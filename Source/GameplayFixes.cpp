@@ -260,21 +260,6 @@ namespace
         return mask;
     }
 
-    float ReadOverscanScale(const std::wstring& path)
-    {
-        wchar_t value[64] = {};
-        GetPrivateProfileStringW(L"Engine", L"SSROverscanScale", L"1.25", value, 64, path.c_str());
-        wchar_t* end = nullptr;
-        const float parsed = std::wcstof(value, &end);
-        if (end == value || *end != L'\0' || !std::isfinite(parsed))
-            return 1.25f;
-        if (parsed < 1.0f)
-            return 1.0f;
-        if (parsed > 2.0f)
-            return 2.0f;
-        return parsed;
-    }
-
     float ParseCameraFovOffset(const wchar_t* value, float fallback)
     {
         wchar_t* end = nullptr;
@@ -293,17 +278,6 @@ namespace
         wchar_t value[64] = {};
         GetPrivateProfileStringW(L"Visual", L"CameraFOVOffset", L"0.0", value, 64, path.c_str());
         return ParseCameraFovOffset(value, 0.0f);
-    }
-
-    int ReadOverscanTestMode(const std::wstring& path)
-    {
-        wchar_t value[16] = {};
-        GetPrivateProfileStringW(L"Engine", L"SSROverscanTestMode", L"0", value, 16, path.c_str());
-        wchar_t* end = nullptr;
-        const long parsed = std::wcstol(value, &end, 10);
-        if (end == value || *end != L'\0' || parsed < 0 || parsed > 10)
-            return 0;
-        return static_cast<int>(parsed);
     }
 
     bool WriteIniValue(const std::wstring& path, const wchar_t* section, const wchar_t* key, const wchar_t* value)
@@ -331,6 +305,9 @@ namespace
             Logger::FileWriteFailure(path.c_str(), "write configuration", ERROR_DIRECTORY);
             return false;
         }
+
+        if (ReadIniString(path, L"General", L"ScriptHookV2CrashFix", L"").empty())
+            success = WriteIniValue(path, L"General", L"ScriptHookV2CrashFix", L"true") && success;
 
         wchar_t existing[8] = {};
         GetPrivateProfileStringW(L"General", L"Logging", L"", existing, 8, path.c_str());
@@ -425,6 +402,11 @@ namespace
             success = WriteIniValue(path, L"Engine", L"ExtendAssetPools", L"true") && success;
 
         existing[0] = L'\0';
+        GetPrivateProfileStringW(L"Engine", L"ScreenSpaceShadowFix", L"", existing, 8, path.c_str());
+        if (!existing[0])
+            success = WriteIniValue(path, L"Engine", L"ScreenSpaceShadowFix", L"false") && success;
+
+        existing[0] = L'\0';
         GetPrivateProfileStringW(L"Engine", L"TextureStreamingStutterFix", L"", existing, 8, path.c_str());
         if (existing[0] == L'\0')
             success = WriteIniValue(path, L"Engine", L"TextureStreamingStutterFix", L"false") && success;
@@ -437,7 +419,10 @@ namespace
         const wchar_t* obsoleteWaterSettings[][2] =
         {
             { L"Engine", L"FixWaterReflectionRendering" },
-            { L"Visual", L"FixWaterReflections" }
+            { L"Visual", L"FixWaterReflections" },
+            { L"Engine", L"ExpandSSRCoverage" },
+            { L"Engine", L"SSROverscanScale" },
+            { L"Engine", L"SSROverscanTestMode" }
         };
         for (const auto& option : obsoleteWaterSettings)
         {
@@ -447,21 +432,6 @@ namespace
                 !Logger::WriteProfileValue(option[0], option[1], nullptr, path.c_str()))
                 success = false;
         }
-
-        existing[0] = L'\0';
-        GetPrivateProfileStringW(L"Engine", L"ExpandSSRCoverage", L"", existing, 8, path.c_str());
-        if (existing[0] == L'\0')
-            success = WriteIniValue(path, L"Engine", L"ExpandSSRCoverage", L"false") && success;
-
-        existing[0] = L'\0';
-        GetPrivateProfileStringW(L"Engine", L"SSROverscanScale", L"", existing, 8, path.c_str());
-        if (existing[0] == L'\0')
-            success = WriteIniValue(path, L"Engine", L"SSROverscanScale", L"1.25") && success;
-
-        existing[0] = L'\0';
-        GetPrivateProfileStringW(L"Engine", L"SSROverscanTestMode", L"", existing, 8, path.c_str());
-        if (existing[0] == L'\0')
-            success = WriteIniValue(path, L"Engine", L"SSROverscanTestMode", L"0") && success;
 
         const wchar_t* obsoleteVRAMSettings[][2] =
         {
@@ -832,6 +802,7 @@ namespace
         const wchar_t* obsoleteGraphicsSettings[][2] =
         {
             { L"Visual", L"FixShadowFlickering" },
+            { L"Visual", L"DisableEyeAdaptation" },
             { L"Visual", L"TestDX12WaterReflection" },
             { L"Engine", L"GFXStateCrashFix" },
             { L"Diagnostics", L"GFXStateCrashFix" }
@@ -954,6 +925,7 @@ namespace
 
     constexpr SettingBinding<bool> booleanSettings[] = {
         { L"General", L"Enabled", &GameplayFixes::Settings::enabled, true },
+        { L"General", L"ScriptHookV2CrashFix", &GameplayFixes::Settings::scriptHookV2CrashFix, true },
         { L"General", L"SettingsMenu", &GameplayFixes::Settings::settingsMenu, true },
         { L"General", L"Notification", &GameplayFixes::Settings::notification, true },
         { L"General", L"FramerateCap", &GameplayFixes::Settings::framerateCap, false },
@@ -964,9 +936,9 @@ namespace
         { L"Engine", L"ExtendStreamingPools", &GameplayFixes::Settings::extendStreamingPools, true },
         { L"Engine", L"OptimizeStreamingMemory", &GameplayFixes::Settings::optimizeStreamingMemory, true },
         { L"Engine", L"ExtendAssetPools", &GameplayFixes::Settings::extendAssetPools, true },
+        { L"Engine", L"ScreenSpaceShadowFix", &GameplayFixes::Settings::screenSpaceShadowFix, false },
         { L"Engine", L"TextureStreamingStutterFix", &GameplayFixes::Settings::textureStreamingStutterFix, false },
         { L"Engine", L"ImproveTextureStreaming", &GameplayFixes::Settings::improveTextureStreaming, true },
-        { L"Engine", L"ExpandSSRCoverage", &GameplayFixes::Settings::expandSsrCoverage, false },
         { L"Gameplay", L"DisableAutoHorseEquip", &GameplayFixes::Settings::noAutoHorseEquip, true },
         { L"Gameplay", L"DisableAutoHorseHolster", &GameplayFixes::Settings::noAutoHorseHolster, true },
         { L"Gameplay", L"DisableHorseAutoJump", &GameplayFixes::Settings::disableHorseAutoJump, false },
@@ -1077,8 +1049,6 @@ namespace
             GameplayFixes::defaultFramerateLimit);
         settings.menuKey = ReadMenuKey(iniPath);
         settings.menuModifier = ParseMenuModifier(ReadIniString(iniPath, L"General", L"MenuModifier", L"none"));
-        settings.ssrOverscanScale = ReadOverscanScale(iniPath);
-        settings.ssrOverscanTestMode = ReadOverscanTestMode(iniPath);
         settings.cameraFovOffset = ReadCameraFovOffset(iniPath);
     }
 }
@@ -1122,11 +1092,9 @@ namespace GameplayFixes
             ", ExtendStreamingPools=" + (settings.extendStreamingPools ? "true" : "false") +
             ", OptimizeStreamingMemory=" + (settings.optimizeStreamingMemory ? "true" : "false") +
             ", ExtendAssetPools=" + (settings.extendAssetPools ? "true" : "false") +
+            ", ScreenSpaceShadowFix=" + (settings.screenSpaceShadowFix ? "true" : "false") +
             ", TextureStreamingStutterFix=" + (settings.textureStreamingStutterFix ? "true" : "false") +
             ", ImproveTextureStreaming=" + (settings.improveTextureStreaming ? "true" : "false") +
-            ", ExpandSSRCoverage=" + (settings.expandSsrCoverage ? "true" : "false") +
-            ", SSROverscanScale=" + std::to_string(settings.ssrOverscanScale) +
-            ", SSROverscanTestMode=" + std::to_string(settings.ssrOverscanTestMode) +
             ", DisableAutoHorseEquip=" + (settings.noAutoHorseEquip ? "true" : "false") +
             ", DisableAutoHorseHolster=" + (settings.noAutoHorseHolster ? "true" : "false") +
             ", DisableHorseAutoJump=" + (settings.disableHorseAutoJump ? "true" : "false") +

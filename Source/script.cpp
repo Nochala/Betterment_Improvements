@@ -25,6 +25,6 @@ void ScriptMain()
             Logger::Log("[INFO] ScriptMain: first update complete.");
             firstUpdate = false;
         }
-        WAIT(GameplayFixes::GetUpdateDelay());
+        WAIT(Main::NotifStats::IsRestartNoticeVisible() ? 0 : GameplayFixes::GetUpdateDelay());
     }
 }

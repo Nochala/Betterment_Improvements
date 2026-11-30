@@ -1,5 +1,4 @@
 #include "../Headers/Display.h"
-#include "../Headers/WaterReflections.h"
 #include "../../Headers/Logger.h"
 #include <windows.h>
 #include <algorithm>
@@ -596,11 +595,8 @@ namespace
         }
     }
 
-    float overscanScale = 1.25f;
     std::atomic<float> cameraFovScale{ 1.0f };
-    bool overscanProjectionRequired = false;
     bool runtimeFovReady = false;
-    bool overscanFovEnabled = false;
     bool ssrCoverageEnabled = false;
 
     constexpr unsigned int maxFovProbeSamples = 48;
@@ -693,14 +689,6 @@ namespace
             return original;
         }
         float result = original;
-        if (overscanFovEnabled)
-        {
-            constexpr float radiansPerDegree = 0.017453292519943295769f;
-            constexpr float degreesPerRadian = 57.295779513082320877f;
-            const float expanded = 2.0f * std::atan(std::tan(original * radiansPerDegree * 0.5f) *
-                overscanScale) * degreesPerRadian;
-            result = std::isfinite(expanded) && expanded < 175.0f ? expanded : original;
-        }
         const float fovScale = cameraFovScale.load(std::memory_order_relaxed);
         if (fovScale != 1.0f)
         {
@@ -746,7 +734,7 @@ namespace
         return nullptr;
     }
 
-    bool InstallOverscanFovHook(float scale)
+    bool InstallCameraFovHook()
     {
         const auto* base = reinterpret_cast<const std::uint8_t*>(GetModuleHandleW(nullptr));
         if (!base)
@@ -854,7 +842,6 @@ namespace
             VirtualFree(relay, 0, MEM_RELEASE);
             return false;
         }
-        overscanScale = scale;
         std::memcpy(originalFovCall, site, fovCallLength);
         std::memcpy(site, patch, sizeof(patch));
         const bool flushed = FlushInstructionCache(GetCurrentProcess(), site, sizeof(patch)) != FALSE;
@@ -880,7 +867,7 @@ namespace
                 fovCallSite = site;
                 fovRelay = relay;
                 std::memcpy(fovCallPatch, patch, sizeof(patch));
-                Logger::Log("[WARNING] ExpandSSRCoverage: constructor call rollback could not be confirmed; relay retained for safety.");
+                Logger::Log("[WARNING] CameraFOVOffset: constructor call rollback could not be confirmed; relay retained for safety.");
             }
             return false;
         }
@@ -890,7 +877,7 @@ namespace
         return true;
     }
 
-    void RemoveOverscanFovHook()
+    void RemoveCameraFovHook()
     {
         if (!fovCallSite)
             return;
@@ -911,7 +898,7 @@ namespace
         fovRelay = nullptr;
     }
 
-    bool InstallOverscanProjectionPatch()
+    bool InstallCameraProjectionPatch()
     {
         if (fovProjectionReadSite)
             return false;
@@ -940,7 +927,7 @@ namespace
             std::memcmp(site, patchedFovProjectionRead, sizeof(patchedFovProjectionRead)) == 0;
     }
 
-    bool RemoveOverscanProjectionPatch()
+    bool RemoveCameraProjectionPatch()
     {
         if (!fovProjectionReadSite)
             return true;
@@ -1058,18 +1045,16 @@ namespace Main::Display
     {
         if (!Logger::IsDebugEnabled())
             return;
-        if (fovCallSite && (ssrCoverageEnabled || cameraFovScale.load(std::memory_order_relaxed) != 1.0f))
+        if (fovCallSite && cameraFovScale.load(std::memory_order_relaxed) != 1.0f)
         {
             fovProbeStart = GetTickCount64();
             fovProbeLastPoll = fovProbeStart;
             fovProbeActive.store(true, std::memory_order_release);
-            Logger::Debug(ssrCoverageEnabled ?
-                "ExpandSSRCoverage: FOV probe active for 90s (no camera changes)." :
-                "CameraFOVOffset: FOV probe active for 90s (no camera changes).");
+            Logger::Debug("CameraFOVOffset: FOV probe active for 90s (no camera changes).");
         }
     }
 
-    void UpdateOverscanDiagnostics()
+    void UpdateCameraFovDiagnostics()
     {
         if (!fovProbeActive.load(std::memory_order_acquire))
             return;
@@ -1086,8 +1071,7 @@ namespace Main::Display
             const FovProbeSample& sample = fovProbeSamples[fovProbeReported];
             char message[256] = {};
             std::snprintf(message, sizeof(message),
-                "%s: FOV sample #%u at +%llums original=%.3f adjusted=%.3f camera=%p context=%p.",
-                ssrCoverageEnabled ? "ExpandSSRCoverage" : "CameraFOVOffset",
+                "CameraFOVOffset: FOV sample #%u at +%llums original=%.3f adjusted=%.3f camera=%p context=%p.",
                 fovProbeReported + 1, static_cast<unsigned long long>(sample.elapsedMs),
                 sample.original, sample.expanded, reinterpret_cast<void*>(sample.camera),
                 reinterpret_cast<void*>(sample.context));
@@ -1099,8 +1083,7 @@ namespace Main::Display
         {
             char message[200] = {};
             std::snprintf(message, sizeof(message),
-                "%s: FOV probe +%llums calls=%u captured=%u reported=%u.",
-                ssrCoverageEnabled ? "ExpandSSRCoverage" : "CameraFOVOffset",
+                "CameraFOVOffset: FOV probe +%llums calls=%u captured=%u reported=%u.",
                 static_cast<unsigned long long>(elapsed), fovProbeCalls.load(),
                 published, fovProbeReported);
             Logger::Debug(message);
@@ -1110,68 +1093,42 @@ namespace Main::Display
         }
     }
 
-    void InitializeOverscanFov(bool modEnabled, bool enabled, float scale, int testMode, float fovOffset)
+    void InitializeCameraFovOffset(bool modEnabled, float fovOffset)
     {
         if (!modEnabled)
             return;
         if (!std::isfinite(fovOffset))
             fovOffset = 0.0f;
-        const float cameraFovOffset = std::clamp(fovOffset, -3.0f, 3.0f);
-        ssrCoverageEnabled = enabled;
-        overscanFovEnabled = enabled && testMode < 3;
-        overscanProjectionRequired = enabled && (testMode == 0 || testMode == 2);
-        const bool projectionEnabled = overscanProjectionRequired || cameraFovOffset != 0.0f;
-        const bool cropEnabled = enabled && (testMode == 0 || testMode >= 3);
-        overscanScale = scale;
-        runtimeFovReady = InstallOverscanFovHook(overscanFovEnabled || cameraFovOffset == 0.0f ? scale : 1.0f);
-        if (!runtimeFovReady && (overscanFovEnabled || cameraFovOffset != 0.0f))
+
+        const float offset = std::clamp(fovOffset, -3.0f, 3.0f);
+        runtimeFovReady = InstallCameraFovHook();
+        if (!runtimeFovReady)
         {
-            Logger::Log(enabled ?
-                "[WARNING] ExpandSSRCoverage: FOV constructor call hook rejected by build, instruction validation, or memory protection; no changes made." :
-                "[WARNING] CameraFOVOffset: FOV constructor call hook rejected by build, instruction validation, or memory protection; no changes made.");
+            if (offset != 0.0f)
+                Logger::Log("[WARNING] CameraFOVOffset: FOV constructor call hook rejected by build, instruction validation, or memory protection.");
             return;
         }
-        if (projectionEnabled)
+
+        if (offset == 0.0f)
+            return;
+
+        if (!InstallCameraProjectionPatch())
         {
-            if (!InstallOverscanProjectionPatch())
-            {
-                if (!RemoveOverscanProjectionPatch())
-                    Logger::Log(enabled ?
-                        "[WARNING] ExpandSSRCoverage: projection patch rollback could not be confirmed." :
-                        "[WARNING] CameraFOVOffset: projection patch rollback could not be confirmed.");
-                runtimeFovReady = false;
-                RemoveOverscanFovHook();
-                Logger::Log(enabled ?
-                    "[WARNING] ExpandSSRCoverage: projection FOV read patch rejected; constructor hook rollback attempted." :
-                    "[WARNING] CameraFOVOffset: projection FOV read patch rejected; constructor hook rollback attempted.");
-                return;
-            }
-            Logger::Debug(enabled ?
-                "ExpandSSRCoverage: projection FOV read +0x026F658A changed from [rbx+0x64C] to [rbx+0x640]." :
-                "CameraFOVOffset: projection FOV read +0x026F658A changed from [rbx+0x64C] to [rbx+0x640].");
+            if (!RemoveCameraProjectionPatch())
+                Logger::Log("[WARNING] CameraFOVOffset: projection patch rollback could not be confirmed.");
+            runtimeFovReady = false;
+            RemoveCameraFovHook();
+            Logger::Log("[WARNING] CameraFOVOffset: projection FOV read patch rejected; constructor hook rollback attempted.");
+            return;
         }
-        cameraFovScale.store(std::pow(1.25f, cameraFovOffset), std::memory_order_relaxed);
-        const bool vulkanCrop = cropEnabled && (scale > 1.0f || testMode == 6) &&
-            WaterReflections::InitializeOverscanCrop(overscanScale, testMode);
-        char message[256] = {};
-        if (enabled)
-        {
-            std::snprintf(message, sizeof(message),
-                "[INFO] ExpandSSRCoverage: mode=%d, constructor=%s, projection=%s, VulkanShader=%s, scale=%.3f; DX12 crop not implemented.",
-                testMode, fovCallSite ? "on" : "off", fovProjectionReadSite ? "on" : "off",
-                vulkanCrop ? (testMode == 4 ? "pass-through" : testMode == 6 ? "identity" :
-                    testMode == 7 ? "flip-728" : testMode == 10 ? "flip-640" : "cropped") : "off",
-                testMode == 6 ? 1.0f : (testMode == 7 || testMode == 10) ? -1.0f :
-                    testMode == 8 ? 1.25f : testMode == 9 ? 1.5f : scale);
-            Logger::Log(message);
-        }
-        if (cameraFovOffset != 0.0f)
-        {
-            std::snprintf(message, sizeof(message),
-                "[INFO] CameraFOVOffset: strength=%+.2f, FOV scale=%.3f, constructor=%s, projection=%s.",
-                cameraFovOffset, cameraFovScale.load(std::memory_order_relaxed), fovCallSite ? "on" : "off", fovProjectionReadSite ? "on" : "off");
-            Logger::Log(message);
-        }
+
+        const float scale = std::pow(1.25f, offset);
+        cameraFovScale.store(scale, std::memory_order_relaxed);
+        char message[192] = {};
+        std::snprintf(message, sizeof(message),
+            "[INFO] CameraFOVOffset: strength=%+.2f, FOV scale=%.3f, constructor=on, projection=on.",
+            offset, scale);
+        Logger::Log(message);
     }
 
     void ApplyCameraFovOffset(float offset)
@@ -1185,11 +1142,11 @@ namespace Main::Display
             return;
         }
 
-        if (offset != 0.0f || overscanProjectionRequired)
+        if (offset != 0.0f)
         {
-            if (!fovProjectionReadSite && !InstallOverscanProjectionPatch())
+            if (!fovProjectionReadSite && !InstallCameraProjectionPatch())
             {
-                RemoveOverscanProjectionPatch();
+                RemoveCameraProjectionPatch();
                 Logger::Log("[WARNING] CameraFOVOffset: projection patch rejected; offset not changed.");
                 return;
             }
@@ -1198,7 +1155,7 @@ namespace Main::Display
         else
         {
             cameraFovScale.store(1.0f, std::memory_order_relaxed);
-            if (!RemoveOverscanProjectionPatch())
+            if (!RemoveCameraProjectionPatch())
                 Logger::Log("[WARNING] CameraFOVOffset: projection read restoration could not be confirmed.");
         }
     }
@@ -1207,10 +1164,10 @@ namespace Main::Display
     {
         runtimeFovReady = false;
         fovProbeActive.store(false, std::memory_order_release);
-        if (!RemoveOverscanProjectionPatch())
+        if (!RemoveCameraProjectionPatch())
             Logger::Log(ssrCoverageEnabled ?
-                "[WARNING] ExpandSSRCoverage: projection FOV read could not be restored during shutdown." :
+                "[WARNING] CameraFOVOffset: projection FOV read could not be restored during shutdown." :
                 "[WARNING] CameraFOVOffset: projection FOV read could not be restored during shutdown.");
-        RemoveOverscanFovHook();
+        RemoveCameraFovHook();
     }
 }

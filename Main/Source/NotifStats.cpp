@@ -34,6 +34,7 @@ namespace
     constexpr std::uint64_t playerPedId = 0x096275889B8E0EE0ULL;
     constexpr std::uint64_t doesEntityExist = 0xD42BD6EB2E0F1677ULL;
     constexpr std::uint64_t isScreenFadedIn = 0x37F9A426FBCF4AF2ULL;
+    constexpr std::uint64_t isPauseMenuActive = 0x535384D6067BA42EULL;
     constexpr char textureDict[] = "generic_textures";
     constexpr char successIcon[] = "tick";
     constexpr char warningIcon[] = "cross";
@@ -57,6 +58,9 @@ namespace
 
     std::atomic<bool> enabled{ true };
     std::atomic<bool> warningPending{ false };
+    std::atomic<bool> restartNoticePending{ false };
+    bool restartNoticeVisible = false;
+    Clock::time_point restartNoticeUntil{};
     std::mutex warningMutex;
     std::deque<std::string> warningQueue;
     std::string lastWarningShown;
@@ -324,19 +328,56 @@ namespace Main::NotifStats
         warningPending.store(true, std::memory_order_release);
     }
 
+    void RequestRestartNotice()
+    {
+        restartNoticePending.store(true, std::memory_order_release);
+    }
+
+    bool IsRestartNoticeVisible()
+    {
+        return restartNoticeVisible;
+    }
+
     void Update()
     {
         Logger::NotifyLogWriteFailure();
+        restartNoticeVisible = false;
         if (Main::ConfigMenu::IsOpen())
         {
             Dismiss();
             return;
         }
-        if (!enabled.load(std::memory_order_acquire) ||
-            (initializedNotificationShown && !warningPending.load(std::memory_order_acquire)))
+        if (!enabled.load(std::memory_order_acquire))
             return;
 
         const auto now = Clock::now();
+        if (restartNoticePending.load(std::memory_order_acquire))
+        {
+            if (restartNoticeUntil != Clock::time_point{} && now >= restartNoticeUntil)
+                restartNoticePending.store(false, std::memory_order_release);
+            else
+            {
+                if (now < nextReadyCheck)
+                    return;
+                if (!GameplayReady() ||
+                    static_cast<std::uint32_t>(InvokeWithoutArgs(isScreenFadedIn)) == 0 ||
+                    static_cast<std::uint32_t>(InvokeWithoutArgs(isPauseMenuActive)) != 0)
+                {
+                    nextReadyCheck = now + std::chrono::milliseconds(250);
+                    return;
+                }
+                if (restartNoticeUntil == Clock::time_point{})
+                {
+                    restartNoticeUntil = now + std::chrono::seconds(10);
+                    Logger::Log("[INFO] Notification: drawing ScriptHook V2 restart notice.");
+                }
+                Main::ConfigMenu::DrawRestartNotice();
+                restartNoticeVisible = true;
+                return;
+            }
+        }
+        if (initializedNotificationShown && !warningPending.load(std::memory_order_acquire))
+            return;
         if (now < nextReadyCheck)
             return;
 

@@ -9,6 +9,7 @@ namespace Main::CrashFixes
     void ObservePedMemoryLimits();
     void ShutdownPackfileLimits();
     void InitializeCrashDiagnostics(bool enabled);
+    void InitializeScreenSpaceShadowFix(bool enabled);
     void RecordCrashDiagnosticsHeartbeat();
     void ReportCrashDiagnosticsStatus();
     void ShutdownCrashDiagnostics();

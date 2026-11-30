@@ -359,6 +359,25 @@ namespace
 
     std::atomic<GFXVulkanGetProcFunction> gfxOriginalVkGetInstanceProcAddr{ nullptr };
     std::atomic<GFXVulkanGetProcFunction> gfxOriginalVkGetDeviceProcAddr{ nullptr };
+
+    struct ShadowShaderModuleCreateInfo
+    {
+        std::int32_t sType;
+        const void* pNext;
+        std::uint32_t flags;
+        std::size_t codeSize;
+        const std::uint32_t* pCode;
+    };
+    static_assert(sizeof(ShadowShaderModuleCreateInfo) == 40);
+
+    using ShadowCreateShaderModule = std::int32_t(WINAPI*)(void*, const ShadowShaderModuleCreateInfo*, const void*, void**);
+    std::atomic<ShadowCreateShaderModule> shadowOriginalCreateShaderModule{ nullptr };
+    std::atomic<bool> screenSpaceShadowFixEnabled{ false };
+    std::atomic<bool> gfxDiagnosticsHooksEnabled{ false };
+    std::atomic<unsigned int> shadowPatchedVariants{ 0 };
+    constexpr unsigned int shadowStatusPresentLimit = 120;
+    std::atomic<unsigned int> shadowStatusPresents{ 0 };
+    std::atomic<bool> shadowReplacementRejected{ false };
     std::atomic<GFXVulkanSubmitFunction> gfxOriginalVkQueueSubmit{ nullptr };
     std::atomic<GFXVulkanSubmitFunction> gfxOriginalVkQueueSubmit2{ nullptr };
     std::atomic<GFXVulkanPresentFunction> gfxOriginalVkQueuePresent{ nullptr };
@@ -1411,8 +1430,16 @@ namespace
             return -3;
         const std::int32_t result = original(queue, info);
         if (result == 0 || result == 1000001003)
-            RecordCacheNodeTiming(CacheNodeTimingSource::Vulkan);
-        if (result < 0 && result != -1000001004)
+        {
+            if (gfxDiagnosticsHooksEnabled.load())
+                RecordCacheNodeTiming(CacheNodeTimingSource::Vulkan);
+            if (screenSpaceShadowFixEnabled.load() && shadowPatchedVariants.load() == 0 &&
+                shadowStatusPresents.load() < shadowStatusPresentLimit &&
+                shadowStatusPresents.fetch_add(1) == shadowStatusPresentLimit - 1 &&
+                shadowPatchedVariants.load() == 0)
+                Logger::Log("[INFO] ScreenSpaceShadowFix: no supported directional shadow shader patched in the first 120 Vulkan presents.");
+        }
+        if (gfxDiagnosticsHooksEnabled.load() && result < 0 && result != -1000001004)
             GFXReportAPIResult("vkQueuePresentKHR", result);
         return result;
     }
@@ -1429,6 +1456,62 @@ namespace
         return result;
     }
 
+#include "ScreenSpaceShadowShaders.inl"
+
+    std::int32_t WINAPI InterceptShadowCreateShaderModule(void* device, const ShadowShaderModuleCreateInfo* info,
+        const void* allocator, void** module)
+    {
+        auto original = shadowOriginalCreateShaderModule.load();
+        if (const auto getDeviceProc = gfxOriginalVkGetDeviceProcAddr.load())
+        {
+            const auto deviceProc = reinterpret_cast<ShadowCreateShaderModule>(getDeviceProc(device, "vkCreateShaderModule"));
+            if (deviceProc && deviceProc != &InterceptShadowCreateShaderModule)
+                original = deviceProc;
+        }
+        if (!original)
+            return -3;
+
+        if (screenSpaceShadowFixEnabled.load() && info && info->sType == 16 && info->pCode && module &&
+            (info->codeSize == 25184 || info->codeSize == 74732) && info->pCode[0] == 0x07230203u)
+        {
+            std::uint64_t hash = 14695981039346656037ull;
+            const auto* bytes = reinterpret_cast<const unsigned char*>(info->pCode);
+            for (std::size_t i = 0; i < info->codeSize; ++i)
+                hash = (hash ^ bytes[i]) * 1099511628211ull;
+
+            auto patched = *info;
+            unsigned int variant = 0;
+            if (info->codeSize == 25184 && hash == 0x582765bcc2d48c07ull)
+            {
+                patched.codeSize = sizeof(shadowShader25184);
+                patched.pCode = shadowShader25184;
+                variant = 1u;
+            }
+            else if (info->codeSize == 74732 && hash == 0xe552307458020543ull)
+            {
+                patched.codeSize = sizeof(shadowShader74732);
+                patched.pCode = shadowShader74732;
+                variant = 2u;
+            }
+            if (variant)
+            {
+                void* shader = nullptr;
+                if (original(device, &patched, allocator, &shader) == 0)
+                {
+                    *module = shader;
+                    if ((shadowPatchedVariants.fetch_or(variant) & variant) == 0)
+                        Logger::Log(variant == 1u ?
+                            "[INFO] ScreenSpaceShadowFix: Vulkan directional shadow shader patched (25184 bytes)." :
+                            "[INFO] ScreenSpaceShadowFix: Vulkan directional shadow shader patched (74732 bytes).");
+                    return 0;
+                }
+                if (!shadowReplacementRejected.exchange(true))
+                    Logger::Log("[WARNING] ScreenSpaceShadowFix: Vulkan rejected a replacement; retrying with the original shader.");
+            }
+        }
+        return original(device, info, allocator, module);
+    }
+
     FARPROC GFXWrapVulkanFunction(LPCSTR name, FARPROC address)
     {
         if (!name || !address)
@@ -1443,6 +1526,21 @@ namespace
             gfxOriginalVkGetDeviceProcAddr.store(reinterpret_cast<GFXVulkanGetProcFunction>(address));
             return reinterpret_cast<FARPROC>(&GFXInterceptVkGetDeviceProcAddr);
         }
+        if (screenSpaceShadowFixEnabled.load() && std::strcmp(name, "vkCreateShaderModule") == 0)
+        {
+            const auto original = reinterpret_cast<ShadowCreateShaderModule>(address);
+            if (original != &InterceptShadowCreateShaderModule)
+                shadowOriginalCreateShaderModule.store(original);
+            return reinterpret_cast<FARPROC>(&InterceptShadowCreateShaderModule);
+        }
+        const bool diagnosticsEnabled = gfxDiagnosticsHooksEnabled.load();
+        if ((diagnosticsEnabled || screenSpaceShadowFixEnabled.load()) && std::strcmp(name, "vkQueuePresentKHR") == 0)
+        {
+            gfxOriginalVkQueuePresent.store(reinterpret_cast<GFXVulkanPresentFunction>(address));
+            return reinterpret_cast<FARPROC>(&GFXInterceptVkQueuePresent);
+        }
+        if (!diagnosticsEnabled)
+            return address;
         if (std::strcmp(name, "vkQueueSubmit") == 0)
         {
             gfxOriginalVkQueueSubmit.store(reinterpret_cast<GFXVulkanSubmitFunction>(address));
@@ -1452,11 +1550,6 @@ namespace
         {
             gfxOriginalVkQueueSubmit2.store(reinterpret_cast<GFXVulkanSubmitFunction>(address));
             return reinterpret_cast<FARPROC>(&GFXInterceptVkQueueSubmit2);
-        }
-        if (std::strcmp(name, "vkQueuePresentKHR") == 0)
-        {
-            gfxOriginalVkQueuePresent.store(reinterpret_cast<GFXVulkanPresentFunction>(address));
-            return reinterpret_cast<FARPROC>(&GFXInterceptVkQueuePresent);
         }
         if (std::strcmp(name, "vkAcquireNextImageKHR") == 0)
         {
@@ -1492,6 +1585,10 @@ namespace
         const FARPROC address = original(module, name);
         if (!address || reinterpret_cast<std::uintptr_t>(name) <= 65535)
             return address;
+        if (module == GetModuleHandleW(L"vulkan-1.dll"))
+            return GFXWrapVulkanFunction(name, address);
+        if (!gfxDiagnosticsHooksEnabled.load())
+            return address;
         if (module == GetModuleHandleW(L"d3d12.dll") &&
             std::strcmp(name, "D3D12CreateDevice") == 0)
         {
@@ -1524,8 +1621,6 @@ namespace
                 return reinterpret_cast<FARPROC>(&GFXInterceptCreateDXGIFactory2);
             }
         }
-        if (module == GetModuleHandleW(L"vulkan-1.dll"))
-            return GFXWrapVulkanFunction(name, address);
         return address;
     }
 
@@ -1560,7 +1655,7 @@ namespace
         GFXFlushTrace();
     }
 
-    unsigned int GFXInstallImportHooks()
+    unsigned int GFXInstallImportHooks(bool shadowOnly = false)
     {
         const auto* base = reinterpret_cast<const std::uint8_t*>(GetModuleHandleW(nullptr));
         const IMAGE_NT_HEADERS64* nt = nullptr;
@@ -1596,7 +1691,8 @@ namespace
                 const auto* imported = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + names[j].u1.AddressOfData);
                 for (auto& hook : gfxImports)
                 {
-                    if (hook.slot || std::strcmp(hook.name, reinterpret_cast<const char*>(imported->Name)) != 0)
+                    if (hook.slot || (shadowOnly && &hook != &gfxImports[0]) ||
+                        std::strcmp(hook.name, reinterpret_cast<const char*>(imported->Name)) != 0)
                         continue;
                     auto* slot = reinterpret_cast<PVOID volatile*>(const_cast<ULONGLONG*>(&slots[j].u1.Function));
                     void* prior = reinterpret_cast<void*>(slots[j].u1.Function);
@@ -1882,6 +1978,7 @@ namespace Main::CrashFixes
             WriteGFXTrace(build);
         }
         GFXConfigureDRED();
+        gfxDiagnosticsHooksEnabled.store(true);
         const unsigned int imports = GFXInstallImportHooks();
         if (imports && Logger::IsDebugEnabled())
             InitializeCacheNodeDiagnostics();
@@ -1963,8 +2060,24 @@ namespace Main::CrashFixes
         }
     }
 
+    void InitializeScreenSpaceShadowFix(bool enabled)
+    {
+        if (!enabled || screenSpaceShadowFixEnabled.exchange(true))
+            return;
+
+        if (!gfxImports[0].slot && !GFXInstallImportHooks(true))
+        {
+            screenSpaceShadowFixEnabled.store(false);
+            Logger::Log("[WARNING] ScreenSpaceShadowFix: Vulkan procedure lookup hook could not be installed.");
+            return;
+        }
+        Logger::Log("[INFO] ScreenSpaceShadowFix: waiting for supported Vulkan directional shadow shaders.");
+    }
+
     void ShutdownCrashDiagnostics()
     {
+        screenSpaceShadowFixEnabled.store(false);
+        gfxDiagnosticsHooksEnabled.store(false);
         InterlockedExchange(&gfxWatchdogEnabled, 0);
         if (gfxWatchdogStop)
             SetEvent(gfxWatchdogStop);

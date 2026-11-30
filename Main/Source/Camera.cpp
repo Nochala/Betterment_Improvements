@@ -1,4 +1,5 @@
 #include "Camera.h"
+#include "../Headers/NotifStats.h"
 #include "../../Headers/Logger.h"
 #include "main.h"
 #include <windows.h>
@@ -10,6 +11,7 @@
 #include <cwchar>
 #include <iterator>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #pragma comment(lib, "shell32.lib")
@@ -437,13 +439,14 @@ namespace
     std::atomic<bool> fullscreenGameFocused{ false };
     std::atomic<bool> fullscreenRestorePending{ false };
     bool fullscreenBackgroundInputReported = false;
-    ULONGLONG fullscreenFocusReturnedAt = 0;
+    bool fullscreenRestoreDuringLoading = false;
+    ULONGLONG fullscreenRestoreReadyAt = 0;
     ULONGLONG fullscreenFocusLostAt = 0;
     ULONGLONG fullscreenLastRestoreInputAt = 0;
     ULONGLONG fullscreenModeCheckedAt = 0;
     std::wstring fullscreenSettingsPath;
 
-    bool ReadVideoSettings(const std::wstring& path, std::string& content)
+    bool ReadConfigFile(const std::wstring& path, std::string& content)
     {
         if (path.empty())
             return false;
@@ -454,7 +457,7 @@ namespace
             return false;
 
         LARGE_INTEGER length = {};
-        const bool validLength = GetFileSizeEx(file, &length) && length.QuadPart > 0 && length.QuadPart <= 262144;
+        const bool validLength = GetFileSizeEx(file, &length) && length.QuadPart >= 0 && length.QuadPart <= 262144;
         if (!validLength)
         {
             CloseHandle(file);
@@ -465,11 +468,99 @@ namespace
         DWORD bytesRead = 0;
         const bool read = ReadFile(file, content.data(), static_cast<DWORD>(content.size()), &bytesRead, nullptr) != 0;
         CloseHandle(file);
-        if (!read || bytesRead == 0)
+        if (!read)
             return false;
         content.resize(bytesRead);
 
         return true;
+    }
+
+    std::string_view TrimIniWhitespace(std::string_view text)
+    {
+        const auto first = text.find_first_not_of(" \t\r");
+        if (first == std::string_view::npos)
+            return {};
+        return text.substr(first, text.find_last_not_of(" \t\r") - first + 1);
+    }
+
+    bool IniNameEquals(std::string_view name, std::string_view expected)
+    {
+        return name.size() == expected.size() && _strnicmp(name.data(), expected.data(), name.size()) == 0;
+    }
+
+    void SetScriptHookIniValue(std::string& content, std::string_view section,
+        std::string_view key, std::string_view value, bool preserveExisting)
+    {
+        const auto firstNewline = content.find('\n');
+        const char* newline = firstNewline != std::string::npos && firstNewline != 0 &&
+            content[firstNewline - 1] != '\r' ? "\n" : "\r\n";
+        const std::size_t start = content.compare(0, 3, "\xEF\xBB\xBF") == 0 ? 3 : 0;
+        std::size_t sectionBody = std::string::npos;
+        bool inSection = false;
+        bool found = false;
+        for (std::size_t pos = start; pos < content.size();)
+        {
+            const auto end = content.find('\n', pos);
+            const std::string_view line(content.data() + pos,
+                (end == std::string::npos ? content.size() : end) - pos);
+            const auto trimmed = TrimIniWhitespace(line);
+            const auto next = end == std::string::npos ? content.size() : end + 1;
+            if (!trimmed.empty() && trimmed.front() == '[')
+            {
+                const auto close = trimmed.find(']');
+                inSection = close != std::string_view::npos &&
+                    IniNameEquals(TrimIniWhitespace(trimmed.substr(1, close - 1)), section);
+                if (inSection && sectionBody == std::string::npos)
+                    sectionBody = next;
+            }
+            else if (inSection && !trimmed.empty() && trimmed.front() != ';' && trimmed.front() != '#')
+            {
+                const auto equals = line.find('=');
+                if (equals != std::string_view::npos && IniNameEquals(TrimIniWhitespace(line.substr(0, equals)), key))
+                {
+                    const auto tail = line.substr(equals + 1);
+                    const auto comment = tail.find_first_of(";#");
+                    const auto field = tail.substr(0, comment);
+                    const auto first = field.find_first_not_of(" \t\r");
+                    const auto offset = first == std::string_view::npos ? field.find('\r') : first;
+                    const auto current = TrimIniWhitespace(field);
+                    found = true;
+                    if ((!preserveExisting || current.empty()) && current != value)
+                    {
+                        const auto valuePos = pos + equals + 1 + (offset == std::string_view::npos ? field.size() : offset);
+                        content.replace(valuePos, current.size(), value);
+                        pos = next - current.size() + value.size();
+                        continue;
+                    }
+                }
+            }
+            pos = next;
+        }
+        if (found)
+            return;
+
+        std::string entry;
+        if (sectionBody == std::string::npos)
+        {
+            if (content.size() > start)
+            {
+                if (content.back() != '\n')
+                    entry += newline;
+                entry += newline;
+            }
+            entry += '[';
+            entry += section;
+            entry += ']';
+            entry += newline;
+            sectionBody = content.size();
+        }
+        else if (sectionBody == content.size() && content.back() != '\n')
+            entry += newline;
+        entry += key;
+        entry += " = ";
+        entry += value;
+        entry += newline;
+        content.insert(sectionBody, entry);
     }
 
     bool ReadVideoSetting(const std::string& content, const char* tag, char& result)
@@ -501,7 +592,7 @@ namespace
     {
         std::string content;
         char mode = 0;
-        if (!ReadVideoSettings(fullscreenSettingsPath, content) ||
+        if (!ReadConfigFile(fullscreenSettingsPath, content) ||
             !ReadVideoSetting(content, "<windowed ", mode))
             return false;
         if (mode != '0' && mode != '1' && mode != '2' && mode != '3')
@@ -510,36 +601,42 @@ namespace
         return true;
     }
 
-    bool ScriptHookV2InterfaceActive()
+    std::wstring ScriptHookV2ConfigPath()
     {
         HMODULE scriptHook = GetModuleHandleW(L"ScriptHookRDR2.dll");
         if (!scriptHook)
-            return false;
+            return {};
 
         const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(scriptHook);
         if (dos->e_magic != IMAGE_DOS_SIGNATURE ||
             dos->e_lfanew < static_cast<LONG>(sizeof(IMAGE_DOS_HEADER)) || dos->e_lfanew > 4096)
-            return false;
+            return {};
 
         const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(
             reinterpret_cast<const std::uint8_t*>(scriptHook) + dos->e_lfanew);
         if (nt->Signature != IMAGE_NT_SIGNATURE ||
             nt->OptionalHeader.SizeOfImage != 0x48A000 ||
             nt->FileHeader.TimeDateStamp != 0x669669F6)
-            return false;
+            return {};
 
         wchar_t modulePath[MAX_PATH] = {};
         const DWORD length = GetModuleFileNameW(scriptHook, modulePath, MAX_PATH);
         if (!length || length >= MAX_PATH)
-            return false;
+            return {};
 
         std::wstring configPath(modulePath, length);
         const std::size_t slash = configPath.find_last_of(L"\\/");
         if (slash == std::wstring::npos)
-            return false;
+            return {};
         configPath.resize(slash + 1);
-        configPath += L"ScriptHookConfig.ini";
+        return configPath + L"ScriptHookConfig.ini";
 
+    }
+
+    bool scriptHookV2InterfaceWasEnabled = false;
+
+    bool ScriptHookV2InterfaceActive(const std::wstring& configPath)
+    {
         const DWORD attributes = GetFileAttributesW(configPath.c_str());
         if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY))
             return false;
@@ -574,14 +671,19 @@ namespace
             fullscreenGameFocused = focused;
         }
 
+        const bool ready = windowFocusReady.load();
+        if (fullscreenRestorePending && !ready)
+            fullscreenRestoreDuringLoading = true;
+
         if (!focused)
         {
-            if (fullscreenGameFocused)
+            fullscreenRestoreReadyAt = 0;
+            if (fullscreenGameFocused && !fullscreenRestorePending)
             {
                 fullscreenFocusLostAt = now;
                 fullscreenRestorePending = fullscreenModeKnown && fullscreenModeSelected &&
                     (fullscreenLastRestoreInputAt == 0 || now - fullscreenLastRestoreInputAt >= 2500);
-                fullscreenFocusReturnedAt = 0;
+                fullscreenRestoreDuringLoading = !ready;
                 if (fullscreenRestorePending && Logger::IsDebugEnabled())
                     Logger::Log("[DEBUG] FixFullscreenTabOut: focus lost; fullscreen restoration queued.");
             }
@@ -596,18 +698,24 @@ namespace
         if (!fullscreenGameFocused)
         {
             fullscreenGameFocused = true;
-            fullscreenFocusReturnedAt = now;
-            if (fullscreenFocusLostAt == 0 || now - fullscreenFocusLostAt < 250)
+            if (!fullscreenRestoreDuringLoading &&
+                (fullscreenFocusLostAt == 0 || now - fullscreenFocusLostAt < 250))
                 fullscreenRestorePending = false;
         }
 
-        if (windowFocusReady && fullscreenRestorePending && fullscreenFocusReturnedAt != 0 &&
-            now - fullscreenFocusReturnedAt >= 1200 && !IsIconic(window) &&
+        if (!ready || !fullscreenRestorePending || IsIconic(window))
+            fullscreenRestoreReadyAt = 0;
+        else if (fullscreenRestoreReadyAt == 0)
+            fullscreenRestoreReadyAt = now;
+
+        if (fullscreenRestoreReadyAt != 0 && now - fullscreenRestoreReadyAt >= 1200 &&
+            GetForegroundWindow() == foreground &&
             (GetAsyncKeyState(VK_MENU) & 0x8000) == 0 &&
             (GetAsyncKeyState(VK_TAB) & 0x8000) == 0 &&
             (GetAsyncKeyState(VK_RETURN) & 0x8000) == 0)
         {
             fullscreenRestorePending = false;
+            fullscreenRestoreReadyAt = 0;
             if (fullscreenModeKnown && fullscreenModeSelected &&
                 (fullscreenLastRestoreInputAt == 0 || now - fullscreenLastRestoreInputAt >= 2500))
             {
@@ -688,34 +796,13 @@ namespace
         }
     }
 
-    void ResetWindowFocusTracking()
-    {
-        fullscreenFocusInitialized = false;
-        fullscreenGameFocused = false;
-        fullscreenRestorePending = false;
-        fullscreenFocusReturnedAt = 0;
-        fullscreenFocusLostAt = 0;
-        minimizeGameFocused = false;
-        minimizeGameWindow = nullptr;
-    }
-
-    void UpdateWindowFocus()
-    {
-        if (!windowFocusReady)
-        {
-            ResetWindowFocusTracking();
-            return;
-        }
-        FixFullscreenTabOut();
-        MinimizeOnTabOut();
-    }
-
     void ResetFullscreenTabOut()
     {
         fullscreenFocusInitialized = false;
         fullscreenGameFocused = false;
         fullscreenRestorePending = false;
-        fullscreenFocusReturnedAt = 0;
+        fullscreenRestoreDuringLoading = false;
+        fullscreenRestoreReadyAt = 0;
         fullscreenFocusLostAt = 0;
         fullscreenModeCheckedAt = GetTickCount64();
         fullscreenSettingsPath.clear();
@@ -740,28 +827,41 @@ namespace
                 "[DEBUG] FixFullscreenTabOut: system.xml selects windowed or borderless mode.");
     }
 
+    void UpdateWindowFocus()
+    {
+        static bool lastFullscreen = false;
+        static bool lastMinimize = false;
+        const bool fullscreen = fullscreenTabOutEnabled.load();
+        const bool minimize = minimizeOnTabOutEnabled.load();
+        if (fullscreen != lastFullscreen)
+        {
+            ResetFullscreenTabOut();
+            lastFullscreen = fullscreen;
+        }
+        if (minimize != lastMinimize)
+        {
+            minimizeGameFocused = false;
+            minimizeGameWindow = nullptr;
+            lastMinimize = minimize;
+            if (minimize)
+                Logger::Log("[INFO] MinimizeOnTabOut: enabled.");
+        }
+
+        FixFullscreenTabOut();
+        if (windowFocusReady)
+            MinimizeOnTabOut();
+        else
+        {
+            minimizeGameFocused = false;
+            minimizeGameWindow = nullptr;
+        }
+    }
+
     DWORD WINAPI WindowFocusMonitor(LPVOID context)
     {
         HANDLE stop = static_cast<HANDLE>(context);
-        bool lastFullscreen = false;
-        bool lastMinimize = false;
         do
         {
-            const bool fullscreen = fullscreenTabOutEnabled.load();
-            const bool minimize = minimizeOnTabOutEnabled.load();
-            if (fullscreen != lastFullscreen)
-            {
-                ResetFullscreenTabOut();
-                lastFullscreen = fullscreen;
-            }
-            if (minimize != lastMinimize)
-            {
-                minimizeGameFocused = false;
-                minimizeGameWindow = nullptr;
-                lastMinimize = minimize;
-                if (minimize)
-                    Logger::Log("[INFO] MinimizeOnTabOut: enabled.");
-            }
             UpdateWindowFocus();
         } while (WaitForSingleObject(stop, 50) == WAIT_TIMEOUT);
         CloseHandle(stop);
@@ -907,12 +1007,78 @@ namespace Main::Camera
         const std::wstring path = std::wstring(documents) + L"\\Rockstar Games\\Red Dead Redemption 2\\Settings\\system.xml";
         std::string content;
         char vsync = 0;
-        return ReadVideoSettings(path, content) && ReadVideoSetting(content, "<vSync ", vsync) && vsync == '1';
+        return ReadConfigFile(path, content) && ReadVideoSetting(content, "<vSync ", vsync) && vsync == '1';
+    }
+
+    void PrepareScriptHookV2Config()
+    {
+        const std::wstring path = ScriptHookV2ConfigPath();
+        if (path.empty())
+            return;
+
+        scriptHookV2InterfaceWasEnabled = ScriptHookV2InterfaceActive(path);
+
+        const DWORD attributes = GetFileAttributesW(path.c_str());
+        const bool exists = attributes != INVALID_FILE_ATTRIBUTES;
+        if (!exists && GetLastError() != ERROR_FILE_NOT_FOUND)
+        {
+            Logger::Log("[WARNING] ScriptHookV2CrashFix: could not inspect ScriptHookConfig.ini.");
+            return;
+        }
+
+        std::string original;
+        if (exists && (!ReadConfigFile(path, original) || original.find('\0') != std::string::npos))
+        {
+            Logger::Log("[WARNING] ScriptHookV2CrashFix: could not read ScriptHookConfig.ini as text.");
+            return;
+        }
+
+        std::string updated = original;
+        SetScriptHookIniValue(updated, "Lua", "Load on startup", "false", false);
+        SetScriptHookIniValue(updated, "Interface", "Enable", "false", false);
+        SetScriptHookIniValue(updated, "Overlay", "Enable", "false", false);
+        SetScriptHookIniValue(updated, "General", "Enable Reload Hotkey", "false", false);
+        SetScriptHookIniValue(updated, "General", "Show errors", "false", false);
+        SetScriptHookIniValue(updated, "General", "Show notifications", "false", false);
+        SetScriptHookIniValue(updated, "Open Key", "Hold Key", "16", true);
+        SetScriptHookIniValue(updated, "Open Key", "Press Key", "45", true);
+        if (updated == original)
+            return;
+
+        const std::wstring directory = path.substr(0, path.find_last_of(L"\\/"));
+        wchar_t temporary[MAX_PATH] = {};
+        if (!GetTempFileNameW(directory.c_str(), L"BMI", 0, temporary))
+        {
+            Logger::Log("[WARNING] ScriptHookV2CrashFix: could not stage ScriptHookConfig.ini.");
+            return;
+        }
+
+        HANDLE file = CreateFileW(temporary, GENERIC_WRITE, 0, nullptr, TRUNCATE_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        bool success = false;
+        if (file != INVALID_HANDLE_VALUE)
+        {
+            DWORD written = 0;
+            success = WriteFile(file, updated.data(), static_cast<DWORD>(updated.size()), &written, nullptr) &&
+                written == updated.size();
+            CloseHandle(file);
+        }
+        if (success)
+            success = MoveFileExW(temporary, path.c_str(),
+                MOVEFILE_WRITE_THROUGH | (exists ? MOVEFILE_REPLACE_EXISTING : 0)) != FALSE;
+        if (!success)
+            DeleteFileW(temporary);
+        Logger::Log(success ?
+            "[INFO] ScriptHookV2CrashFix: updated ScriptHookConfig.ini for the next ScriptHook load." :
+            "[WARNING] ScriptHookV2CrashFix: could not update ScriptHookConfig.ini.");
+        if (success)
+            NotifStats::RequestRestartNotice();
     }
 
     void InitializeWindowFocus(bool fixFullscreenTabOut, bool minimizeOnTabOut)
     {
-        const bool v2InterfaceActive = (fixFullscreenTabOut || minimizeOnTabOut) && ScriptHookV2InterfaceActive();
+        const bool v2InterfaceActive = (fixFullscreenTabOut || minimizeOnTabOut) &&
+            (scriptHookV2InterfaceWasEnabled || ScriptHookV2InterfaceActive(ScriptHookV2ConfigPath()));
         const bool effectiveFullscreenTabOut = fixFullscreenTabOut && !v2InterfaceActive;
         const bool effectiveMinimizeOnTabOut = minimizeOnTabOut && !v2InterfaceActive;
         fullscreenTabOutEnabled.store(effectiveFullscreenTabOut);

@@ -11,6 +11,7 @@ namespace GameplayFixes
     struct Settings
     {
         bool enabled = true;
+        bool scriptHookV2CrashFix = true;
         bool settingsMenu = true;
         bool notification = true;
         bool framerateCap = false;
@@ -25,6 +26,7 @@ namespace GameplayFixes
         bool extendStreamingPools = true;
         bool optimizeStreamingMemory = true;
         bool extendAssetPools = true;
+        bool screenSpaceShadowFix = false;
         bool textureStreamingStutterFix = false;
         bool improveTextureStreaming = true;
         bool noAutoHorseEquip = true;
@@ -64,9 +66,6 @@ namespace GameplayFixes
         bool disableChromaticAberration = false;
         bool disableCompositeDithering = false;
         float cameraFovOffset = 0.0f;
-        bool expandSsrCoverage = false;
-        float ssrOverscanScale = 1.25f;
-        int ssrOverscanTestMode = 0;
         bool enableDLSSAutoExposure = false;
         bool disableInteriorLighting = false;
         bool disableDistantLights = false;

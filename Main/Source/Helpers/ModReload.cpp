@@ -33,10 +33,9 @@ namespace Main::ModReload
             return true;
         static constexpr const wchar_t* keys[] =
         {
-            L"Enabled", L"TextureCrashFix", L"ExtendHeapLimits", L"ExtendPackfileLimits",
+            L"Enabled", L"ScriptHookV2CrashFix", L"TextureCrashFix", L"ExtendHeapLimits", L"ExtendPackfileLimits",
             L"ExtendPedMemoryLimits", L"ExtendStreamingPools", L"ExtendAssetPools",
             L"OptimizeStreamingMemory", L"TextureStreamingStutterFix", L"ImproveTextureStreaming",
-            L"ExpandSSRCoverage", L"SSROverscanScale", L"SSROverscanTestMode",
             L"CrashDiagnostics", L"DumpNativeHashes", L"EnableDLSSAutoExposure",
             L"RemoveBlackBars", L"SkipIntroSplashes", L"SkipLegal", L"StraightToStoryMode"
         };
@@ -58,6 +57,7 @@ namespace Main::ModReload
             }
         };
         keepStartup(current.enabled, next.enabled);
+        keepStartup(current.scriptHookV2CrashFix, next.scriptHookV2CrashFix);
         keepStartup(current.textureCrashFix, next.textureCrashFix);
         keepStartup(current.extendHeapLimits, next.extendHeapLimits);
         keepStartup(current.extendPackfileLimits, next.extendPackfileLimits);
@@ -66,11 +66,9 @@ namespace Main::ModReload
         keepStartup(current.extendStreamingPools, next.extendStreamingPools);
         keepStartup(current.optimizeStreamingMemory, next.optimizeStreamingMemory);
         keepStartup(current.extendAssetPools, next.extendAssetPools);
+        keepStartup(current.screenSpaceShadowFix, next.screenSpaceShadowFix);
         keepStartup(current.textureStreamingStutterFix, next.textureStreamingStutterFix);
         keepStartup(current.improveTextureStreaming, next.improveTextureStreaming);
-        keepStartup(current.expandSsrCoverage, next.expandSsrCoverage);
-        keepStartup(current.ssrOverscanScale, next.ssrOverscanScale);
-        keepStartup(current.ssrOverscanTestMode, next.ssrOverscanTestMode);
         keepStartup(current.enableDLSSAutoExposure, next.enableDLSSAutoExposure);
         keepStartup(current.skipIntroSplashes, next.skipIntroSplashes);
         keepStartup(current.skipLegal, next.skipLegal);

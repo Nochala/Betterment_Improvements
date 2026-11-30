@@ -58,6 +58,9 @@ namespace
     constexpr ULONGLONG horseFollowRefreshMs = 650;
     constexpr ULONGLONG horseFollowRecoveryMs = 5500;
     constexpr ULONGLONG horseWhistleCooldownMs = 1000;
+    constexpr ULONGLONG horseRecallSettleMs = 500;
+    constexpr ULONGLONG horseRecallStallMs = 5500;
+    constexpr int horseRecallApproachMs = 120000;
     constexpr ULONGLONG horseBlipRefreshMs = 800;
     constexpr ULONGLONG horseHelpPollMs = 75;
     constexpr ULONGLONG horseHelpClearRepeatMs = 250;
@@ -80,6 +83,12 @@ namespace
     bool pendingWhistle = false;
     std::uint32_t pendingWhistleHorse = 0;
     ULONGLONG pendingWhistleAt = 0;
+    std::uint32_t recallingHorse = 0;
+    ULONGLONG nextRecallCheck = 0;
+    ULONGLONG lastRecallProgressAt = 0;
+    float lastRecallDistance = 0.0f;
+    bool recallApproachIssued = false;
+    bool recallRecoveryIssued = false;
     std::uint32_t followHorse = 0;
     std::uint32_t whistleControl = 0;
     std::uint32_t followControl = 0;
@@ -94,9 +103,11 @@ namespace
     std::uint32_t horseBlipOwner = 0;
     std::uint32_t recentWhistleHorse = 0;
     bool horseBlipOverridden = false;
+    bool horseBlipPulsing = false;
     bool horseGameplayReady = true;
     ULONGLONG nextHorseGameplayCheck = 0;
     std::uint32_t inRangeModifier = 0;
+    std::uint32_t recallPulseModifier = 0;
     std::uint32_t outOfRangeModifier = 0;
     std::uint32_t previousHelpMessage = 0;
     std::uint32_t helpMessageBeforeWhistle = 0;
@@ -754,8 +765,19 @@ namespace
         lastFollowDistance = 0.0f;
     }
 
+    void ResetRecall()
+    {
+        recallingHorse = 0;
+        nextRecallCheck = 0;
+        lastRecallProgressAt = 0;
+        lastRecallDistance = 0.0f;
+        recallApproachIssued = false;
+        recallRecoveryIssued = false;
+    }
+
     void ResetWhistleState()
     {
+        ResetRecall();
         pendingWhistle = false;
         pendingWhistleHorse = 0;
         pendingWhistleAt = 0;
@@ -956,21 +978,30 @@ namespace
         }
     }
 
+    void RemoveHorseBlipModifier(std::uint32_t modifier)
+    {
+        nativeInit(blipRemoveModifier);
+        nativePush64(horseBlip);
+        nativePush64(modifier);
+        nativeCall();
+    }
+
     void RestoreHorseBlip()
     {
-        if (horseBlipOverridden && horseBlip && horseBlipOwner &&
+        if ((horseBlipOverridden || horseBlipPulsing) && horseBlip && horseBlipOwner &&
             InvokeInt(doesEntityExist, horseBlipOwner) &&
             InvokeInt(getBlipFromEntity, horseBlipOwner) == horseBlip &&
             InvokeInt(doesBlipExist, horseBlip))
         {
-            nativeInit(blipRemoveModifier);
-            nativePush64(horseBlip);
-            nativePush64(inRangeModifier);
-            nativeCall();
+            if (horseBlipOverridden)
+                RemoveHorseBlipModifier(inRangeModifier);
+            if (horseBlipPulsing)
+                RemoveHorseBlipModifier(recallPulseModifier);
         }
         horseBlip = 0;
         horseBlipOwner = 0;
         horseBlipOverridden = false;
+        horseBlipPulsing = false;
     }
 
     void UpdateHorseBlip(std::uint32_t player, bool onMount, ULONGLONG now)
@@ -1026,7 +1057,26 @@ namespace
             horseBlipOverridden = true;
         }
         else if (horseBlipOverridden)
-            RestoreHorseBlip();
+        {
+            RemoveHorseBlipModifier(inRangeModifier);
+            horseBlipOverridden = false;
+        }
+
+        const bool shouldPulse = recallingHorse == horse ||
+            (pendingWhistle && pendingWhistleHorse == horse && recentWhistleHorse == horse);
+        if (shouldPulse && !horseBlipPulsing)
+        {
+            nativeInit(blipAddModifier);
+            nativePush64(blip);
+            nativePush64(recallPulseModifier);
+            nativeCall();
+            horseBlipPulsing = true;
+        }
+        else if (!shouldPulse && horseBlipPulsing)
+        {
+            RemoveHorseBlipModifier(recallPulseModifier);
+            horseBlipPulsing = false;
+        }
     }
 
     void UpdateWhistleHelp(ULONGLONG now)
@@ -1069,18 +1119,18 @@ namespace
         nativeCall();
     }
 
-    void RequestFollow(std::uint32_t horse, std::uint32_t player)
+    void RequestFollow(std::uint32_t horse, std::uint32_t player, bool recall = false)
     {
         nativeInit(taskFollowToOffsetOfEntity);
         nativePush64(horse);
         nativePush64(player);
-        nativePush64(FloatArg(1.5f));
-        nativePush64(FloatArg(-8.0f));
+        nativePush64(FloatArg(recall ? 0.0f : 1.5f));
+        nativePush64(FloatArg(recall ? 0.0f : -8.0f));
         nativePush64(FloatArg(0.0f));
         nativePush64(FloatArg(1.4f));
-        nativePush64(static_cast<std::uint64_t>(-1));
-        nativePush64(FloatArg(5.0f));
-        nativePush64(1);
+        nativePush64(static_cast<std::uint64_t>(recall ? horseRecallApproachMs : -1));
+        nativePush64(FloatArg(recall ? 8.0f : 5.0f));
+        nativePush64(recall ? 0 : 1);
         nativePush64(0);
         nativePush64(0);
         nativePush64(0);
@@ -1088,12 +1138,68 @@ namespace
         nativeCall();
     }
 
+    void UpdateRecall(std::uint32_t player, ULONGLONG now)
+    {
+        if (!recallingHorse || now < nextRecallCheck)
+            return;
+        const std::uint32_t horse = GetUsableHorse(player);
+        if (horse != recallingHorse || InvokeInt(isPedFleeing, horse))
+        {
+            ResetRecall();
+            return;
+        }
+        nextRecallCheck = now + horseFollowRefreshMs;
+        Position playerPos = {}, horsePos = {};
+        if (!ReadPosition(player, playerPos) || !ReadPosition(horse, horsePos))
+        {
+            if (now - lastRecallProgressAt >= horseRecallStallMs)
+                ResetRecall();
+            return;
+        }
+
+        const float distance = std::sqrt(DistanceSquared(playerPos, horsePos));
+        if (distance <= 8.0f)
+        {
+            ResetRecall();
+            return;
+        }
+        if (!recallApproachIssued)
+        {
+            RequestWhistle(horse, player);
+            recallApproachIssued = true;
+            lastRecallDistance = distance;
+            lastRecallProgressAt = now;
+            if (Logger::IsDebugEnabled())
+                Logger::Debug("DisableHorseWhistleDistance: issued native whistle task.");
+            return;
+        }
+        if (distance < lastRecallDistance - 2.0f)
+        {
+            lastRecallDistance = distance;
+            lastRecallProgressAt = now;
+        }
+        if (now - lastRecallProgressAt < horseRecallStallMs)
+            return;
+        if (recallRecoveryIssued)
+        {
+            ResetRecall();
+            return;
+        }
+
+        RequestFollow(horse, player, true);
+        recallRecoveryIssued = true;
+        lastRecallDistance = distance;
+        lastRecallProgressAt = now;
+        if (Logger::IsDebugEnabled())
+            Logger::Debug("DisableHorseWhistleDistance: issued approach task after stalled recall.");
+    }
+
     void UpdateHorseCommands(std::uint32_t player, bool onMount, ULONGLONG now)
     {
         if (!disableWhistleDistance && !fixFollowBehavior)
             return;
         if ((onMount || (helpSuppressionUntil > now && !InvokeInt(isPedOnFoot, player))) &&
-            (pendingWhistle || followActive || helpSuppressionUntil > now || recentDistantWhistleUntil > now))
+            (pendingWhistle || recallingHorse || followActive || helpSuppressionUntil > now || recentDistantWhistleUntil > now))
         {
             CancelFollow();
             ResetWhistleState();
@@ -1104,8 +1210,9 @@ namespace
             helpSuppressionUntil = now + horseWhistleHelpWindowMs;
         const bool whistle = disableWhistleDistance && JustPressed(whistleControl);
         const bool follow = fixFollowBehavior && JustPressed(followControl);
-        const bool stop = fixFollowBehavior && (JustPressed(stayControl) || JustPressed(fleeControl));
-        if (!whistle && !follow && !stop && !followActive && !pendingWhistle)
+        const bool stop = (fixFollowBehavior || pendingWhistle || recallingHorse) &&
+            (JustPressed(stayControl) || JustPressed(fleeControl));
+        if (!whistle && !follow && !stop && !followActive && !pendingWhistle && !recallingHorse)
             return;
         if (stop || onMount || !InvokeInt(isPedOnFoot, player) || Main::MissionState::IsActiveOrRecentlyEnded(1500))
         {
@@ -1123,6 +1230,8 @@ namespace
             }
             if (follow)
             {
+                ResetRecall();
+                pendingWhistle = false;
                 followActive = true;
                 followTaskIssued = false;
                 followHorse = horse;
@@ -1131,7 +1240,7 @@ namespace
                 lastFollowDistance = 0.0f;
                 nextFollowCheck = followTaskAt;
             }
-            if (whistle)
+            if (whistle && !follow)
             {
                 Position playerPos = {}, horsePos = {};
                 const bool positionsAvailable = ReadPosition(player, playerPos) && ReadPosition(horse, horsePos);
@@ -1158,6 +1267,7 @@ namespace
                 if (!pendingWhistle && now >= nextWhistleAt)
                 {
                     nextWhistleAt = now + horseWhistleCooldownMs;
+                    ResetRecall();
                     pendingWhistle = true;
                     pendingWhistleHorse = horse;
                     pendingWhistleAt = now + 350;
@@ -1192,14 +1302,15 @@ namespace
                                 diagnostics.safeCoords, diagnostics.roadNodes, diagnostics.groundCoords, diagnostics.rejected);
                             Logger::Debug(message);
                         }
-                        RequestWhistle(horse, player);
-                        if (Logger::IsDebugEnabled())
-                            Logger::Debug("DisableHorseWhistleDistance: issued native whistle task.");
+                        recallingHorse = horse;
+                        nextRecallCheck = now + horseRecallSettleMs;
+                        lastRecallProgressAt = now;
                     }
                 }
             }
         }
-        if (!followActive || now < nextFollowCheck)
+        UpdateRecall(player, now);
+        if (recallingHorse || !followActive || now < nextFollowCheck)
             return;
         nextFollowCheck = now + horseFollowRefreshMs;
         const std::uint32_t horse = GetUsableHorse(player);
@@ -1282,11 +1393,13 @@ namespace Main::Horse
         {
             whistleControl = HashName("INPUT_WHISTLE");
             inRangeModifier = HashName("BLIP_MODIFIER_PLAYER_HORSE_IN_RANGE");
+            recallPulseModifier = HashName("BLIP_MODIFIER_PULSE_FOREVER");
             outOfRangeModifier = HashName("BLIP_MODIFIER_PLAYER_HORSE_OUT_OF_RANGE");
         }
         if (fixFollowBehavior)
-        {
             followControl = HashName("INPUT_HORSE_COMMAND_FOLLOW");
+        if (disableWhistleDistance || fixFollowBehavior)
+        {
             stayControl = HashName("INPUT_HORSE_COMMAND_STAY");
             fleeControl = HashName("INPUT_HORSE_COMMAND_FLEE");
         }

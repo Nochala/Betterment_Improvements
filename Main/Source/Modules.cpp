@@ -10,7 +10,6 @@
 #include "Player.h"
 #include "Looting.h"
 #include "Gunz.h"
-#include "WaterReflections.h"
 #include "../Headers/Display.h"
 #include "DLSS.h"
 #include "MissionState.h"
@@ -1070,15 +1069,16 @@ namespace Main
 {
     void InitializeEarly(const GameplayFixes::Settings& settings)
     {
+        if (settings.enabled && settings.scriptHookV2CrashFix)
+            Camera::PrepareScriptHookV2Config();
         Camera::InitializeWindowFocus(settings.enabled && settings.fixFullscreenTabOut,
             settings.enabled && settings.minimizeOnTabOut);
         CrashFixes::ExtendHeapLimits(settings.enabled && settings.extendHeapLimits);
         CrashFixes::ExtendPackfileLimits(settings.enabled && settings.extendPackfileLimits);
         CrashFixes::ExtendPedMemoryLimits(settings.enabled && settings.extendPedMemoryLimits);
         CrashFixes::InitializeCrashDiagnostics(settings.enabled && settings.crashDiagnostics);
-        Display::InitializeOverscanFov(settings.enabled, settings.enabled && settings.expandSsrCoverage,
-            settings.ssrOverscanScale, settings.ssrOverscanTestMode,
-            settings.enabled ? settings.cameraFovOffset : 0.0f);
+        CrashFixes::InitializeScreenSpaceShadowFix(settings.enabled && settings.screenSpaceShadowFix);
+        Display::InitializeCameraFovOffset(settings.enabled, settings.cameraFovOffset);
         DLSS::Initialize(settings.enabled && settings.enableDLSSAutoExposure);
         CrashFixes::InitializeTextureStreamingStutterFix(settings.enabled && settings.textureStreamingStutterFix);
         CrashFixes::InitializeImproveTextureStreaming(settings.enabled && settings.improveTextureStreaming);
@@ -1164,7 +1164,6 @@ namespace Main
             Logger::Log("[INFO] DisableBodySearchHonorLoss: enabled outside missions.");
         if (disableAntagonizeHonorLoss)
             Logger::Log("[INFO] DisableAntagonizeHonorLoss: enabled outside missions.");
-        WaterReflections::ReportStartupStatus();
         Display::ReportCameraStartupStatus();
         DLSS::ReportStartupStatus();
     }
@@ -1196,7 +1195,7 @@ namespace Main
         }
         Lighting::Update();
         Camera::Update();
-        Display::UpdateOverscanDiagnostics();
+        Display::UpdateCameraFovDiagnostics();
         Display::UpdateTimecycleEffects(settings.enabled && settings.disableVignette,
             settings.enabled && settings.disableBloom,
             settings.enabled && settings.disableChromaticAberration);

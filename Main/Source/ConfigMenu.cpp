@@ -348,21 +348,7 @@ namespace
             float number = 0.0f;
             if (ParseNumber(value, number))
             {
-                if (Same(key, L"SSROverscanScale"))
-                {
-                    result.type = ValueType::Number;
-                    result.minValue = 1.0f;
-                    result.maxValue = 2.0f;
-                    result.increment = 0.05f;
-                }
-                else if (Same(key, L"SSROverscanTestMode"))
-                {
-                    result.type = ValueType::Number;
-                    result.minValue = 0.0f;
-                    result.maxValue = 10.0f;
-                    result.increment = 1.0f;
-                }
-                else if (Same(key, L"CameraFOVOffset"))
+                if (Same(key, L"CameraFOVOffset"))
                 {
                     result.type = ValueType::Number;
                     result.minValue = -3.0f;
@@ -374,23 +360,12 @@ namespace
         return result;
     }
 
-    bool IsExperimentalMenuOption(const std::wstring& key)
-    {
-        static constexpr const wchar_t* keys[] =
-        {
-            L"ExpandSSRCoverage", L"SSROverscanScale", L"SSROverscanTestMode"
-        };
-        for (const wchar_t* experimentalKey : keys)
-            if (Same(key, experimentalKey))
-                return true;
-        return false;
-    }
-
     const wchar_t* DefaultSettingValue(const std::wstring& section, const std::wstring& key)
     {
         struct SettingDefault { const wchar_t* section; const wchar_t* key; const wchar_t* value; };
         static constexpr SettingDefault defaults[] =
         {
+            { L"General", L"ScriptHookV2CrashFix", L"true" },
             { L"General", L"Logging", L"true" },
             { L"General", L"DebugLogging", L"true" },
             { L"General", L"FramerateCap", L"false" },
@@ -566,8 +541,9 @@ namespace
                     if (separator == std::wstring::npos || separator == 0)
                         continue;
                     const std::wstring key = setting.substr(0, separator);
-                    if (!IsExperimentalMenuOption(key) &&
-                        (!Same(section.name, L"Visual") || DefaultSettingValue(section.name, key) != nullptr) &&
+                    if (Same(section.name, L"Engine") && Same(key, L"ScreenSpaceShadowFix"))
+                        continue;
+                    if ((!Same(section.name, L"Visual") || DefaultSettingValue(section.name, key) != nullptr) &&
                         !(Same(section.name, L"General") && (Same(key, L"Enabled") || Same(key, L"SettingsMenu"))))
                         section.entries.push_back(MakeEntry(key, setting.substr(separator + 1)));
                 }
@@ -1001,6 +977,7 @@ namespace
         struct HelpText { const wchar_t* key; const char* description; };
         static constexpr HelpText help[] =
         {
+            { L"ScriptHookV2CrashFix", "Turns off ScriptHook V2 options in its INI. The Betterment launcher applies this before ScriptHook loads." },
             { L"Logging", "Writes general mod activity to the log file." },
             { L"DebugLogging", "Adds detailed debug information to the log." },
             { L"FramerateCap", "Limit the gameplay frame rate using Framerate Limit." },
@@ -1020,9 +997,6 @@ namespace
             { L"ExtendAssetPools", "Raises asset pool limits to help avoid exhaustion." },
             { L"TextureStreamingStutterFix", "Applies a fix targeting texture-streaming stutter." },
             { L"ImproveTextureStreaming", "Improves how textures are requested and streamed." },
-            { L"ExpandSSRCoverage", "Expands screen-space reflection coverage where supported." },
-            { L"SSROverscanScale", "Adjusts the amount of extra screen-space reflection coverage." },
-            { L"SSROverscanTestMode", "Selects a diagnostic mode for screen-space reflection overscan." },
             { L"SkipIntroSplashes", "Skips the introductory splash screens at startup." },
             { L"SkipLegal", "Skips the legal splash screen at startup." },
             { L"SkipIntroSplashesAndLegal", "Skips introductory splash and legal screens." },
@@ -1587,6 +1561,13 @@ namespace
 
 namespace Main::ConfigMenu
 {
+    void DrawRestartNotice()
+    {
+        ScreenText("Restart Required", 0.05f, 0.11f, 0.42f, 255, 229, 176, true, false);
+        ScreenText("Restart RDR2 to apply the ScriptHook V2 settings.", 0.05f, 0.145f,
+            0.29f, 255, 250, 238, false, false);
+    }
+
     void Initialize(const std::wstring& iniPath, const GameplayFixes::Settings& settings)
     {
         configPath = iniPath;
