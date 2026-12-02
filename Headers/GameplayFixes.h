@@ -22,6 +22,7 @@ namespace GameplayFixes
         bool extendHeapLimits = true;
         bool extendPackfileLimits = true;
         bool extendPedMemoryLimits = true;
+        bool extendWeaponLimits = true;
         bool crashDiagnostics = false;
         bool extendStreamingPools = true;
         bool optimizeStreamingMemory = true;
@@ -29,6 +30,8 @@ namespace GameplayFixes
         bool screenSpaceShadowFix = false;
         bool textureStreamingStutterFix = false;
         bool improveTextureStreaming = true;
+        bool improveShaderCaching = true;
+        bool improvePopulationStreaming = false;
         bool noAutoHorseEquip = true;
         bool noAutoHorseHolster = true;
         bool disableHorseAutoJump = false;
@@ -64,6 +67,10 @@ namespace GameplayFixes
         bool disableVignette = false;
         bool disableBloom = false;
         bool disableChromaticAberration = false;
+        int reduceColorCorrection = 60;
+        bool disableFilmGrain = false;
+        bool disableScreenSpaceShadows = false;
+        bool disableScreenSpaceReflections = false;
         bool disableCompositeDithering = false;
         float cameraFovOffset = 0.0f;
         bool enableDLSSAutoExposure = false;
@@ -87,6 +94,7 @@ namespace GameplayFixes
         bool disableWantedMusic = false;
     };
 
+    int ParseColorCorrectionReduction(const std::wstring& value);
     void InitializeEarly();
     void Initialize();
     void ApplyMenuSetting(const wchar_t* section, const wchar_t* key, const std::wstring& value);

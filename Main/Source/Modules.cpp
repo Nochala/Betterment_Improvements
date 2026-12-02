@@ -6,11 +6,13 @@
 #include "Lighting.h"
 #include "Camera.h"
 #include "CrashFixes.h"
+#include "ShaderCaching.h"
 #include "Horse.h"
 #include "Player.h"
 #include "Looting.h"
 #include "Gunz.h"
 #include "../Headers/Display.h"
+#include "../Headers/WaterReflections.h"
 #include "DLSS.h"
 #include "MissionState.h"
 #include "SelfDefense.h"
@@ -21,6 +23,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include "Engine.h"
 
 namespace
 {
@@ -1077,6 +1080,7 @@ namespace Main
         CrashFixes::ExtendPackfileLimits(settings.enabled && settings.extendPackfileLimits);
         CrashFixes::ExtendPedMemoryLimits(settings.enabled && settings.extendPedMemoryLimits);
         CrashFixes::InitializeCrashDiagnostics(settings.enabled && settings.crashDiagnostics);
+        CrashFixes::InitializeFramerateCap(settings.enabled && settings.framerateCap ? settings.framerateLimit : 0);
         CrashFixes::InitializeScreenSpaceShadowFix(settings.enabled && settings.screenSpaceShadowFix);
         Display::InitializeCameraFovOffset(settings.enabled, settings.cameraFovOffset);
         DLSS::Initialize(settings.enabled && settings.enableDLSSAutoExposure);
@@ -1086,17 +1090,23 @@ namespace Main
         CrashFixes::ExtendWritableResourceSlots(settings.enabled && settings.extendAssetPools);
         CrashFixes::ExtendStreamingPools(settings.enabled && settings.extendStreamingPools,
             settings.enabled && settings.extendAssetPools,
-            settings.enabled && settings.optimizeStreamingMemory);
+            settings.enabled && settings.optimizeStreamingMemory,
+            settings.enabled && settings.extendWeaponLimits);
         SkipIntro::Initialize(settings.enabled && settings.skipIntroSplashes,
             settings.enabled && settings.skipLegal, settings.enabled && settings.straightToStoryMode);
         Looting::InitializeEarly(settings.enabled && settings.noAutoAmmoPickup);
+        ShaderCaching::Initialize(settings.enabled && settings.improveShaderCaching);
     }
 
     void Initialize(const GameplayFixes::Settings& settings)
     {
+        Display::UpdateScreenSpaceShadows(settings.enabled && settings.disableScreenSpaceShadows);
+        WaterReflections::UpdateScreenSpaceReflections(settings.enabled && settings.disableScreenSpaceReflections);
         Display::UpdateTimecycleEffects(settings.enabled && settings.disableVignette,
             settings.enabled && settings.disableBloom,
-            settings.enabled && settings.disableChromaticAberration);
+            settings.enabled && settings.disableChromaticAberration,
+            settings.enabled && settings.disableFilmGrain,
+            settings.enabled ? settings.reduceColorCorrection : 0);
         Display::UpdateCompositeDithering(settings.enabled && settings.disableCompositeDithering);
         Audio::Initialize(settings.enabled && settings.disableAmbientMusic,
             settings.enabled && settings.disableCombatMusic,
@@ -1194,11 +1204,16 @@ namespace Main
             return;
         }
         Lighting::Update();
+        Engine::UpdatePopulationStreaming(settings.enabled && settings.improvePopulationStreaming);
         Camera::Update();
         Display::UpdateCameraFovDiagnostics();
+        Display::UpdateScreenSpaceShadows(settings.enabled && settings.disableScreenSpaceShadows);
+        WaterReflections::UpdateScreenSpaceReflections(settings.enabled && settings.disableScreenSpaceReflections);
         Display::UpdateTimecycleEffects(settings.enabled && settings.disableVignette,
             settings.enabled && settings.disableBloom,
-            settings.enabled && settings.disableChromaticAberration);
+            settings.enabled && settings.disableChromaticAberration,
+            settings.enabled && settings.disableFilmGrain,
+            settings.enabled ? settings.reduceColorCorrection : 0);
         Horse::Update();
         Player::Update();
         Gunz::Update();

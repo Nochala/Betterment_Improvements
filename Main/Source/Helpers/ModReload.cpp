@@ -3,6 +3,7 @@
 #include "../../Headers/Audio.h"
 #include "../../Headers/Camera.h"
 #include "../../Headers/Display.h"
+#include "../../Headers/WaterReflections.h"
 #include "../../Headers/Gunz.h"
 #include "../../Headers/Horse.h"
 #include "../../Headers/Lighting.h"
@@ -62,6 +63,7 @@ namespace Main::ModReload
         keepStartup(current.extendHeapLimits, next.extendHeapLimits);
         keepStartup(current.extendPackfileLimits, next.extendPackfileLimits);
         keepStartup(current.extendPedMemoryLimits, next.extendPedMemoryLimits);
+        keepStartup(current.extendWeaponLimits, next.extendWeaponLimits);
         keepStartup(current.crashDiagnostics, next.crashDiagnostics);
         keepStartup(current.extendStreamingPools, next.extendStreamingPools);
         keepStartup(current.optimizeStreamingMemory, next.optimizeStreamingMemory);
@@ -69,6 +71,8 @@ namespace Main::ModReload
         keepStartup(current.screenSpaceShadowFix, next.screenSpaceShadowFix);
         keepStartup(current.textureStreamingStutterFix, next.textureStreamingStutterFix);
         keepStartup(current.improveTextureStreaming, next.improveTextureStreaming);
+        keepStartup(current.improveShaderCaching, next.improveShaderCaching);
+        keepStartup(current.improvePopulationStreaming, next.improvePopulationStreaming);
         keepStartup(current.enableDLSSAutoExposure, next.enableDLSSAutoExposure);
         keepStartup(current.skipIntroSplashes, next.skipIntroSplashes);
         keepStartup(current.skipLegal, next.skipLegal);
@@ -174,6 +178,8 @@ namespace Main::ModReload
         }
         if (current.disableForcedScope != next.disableForcedScope)
             Main::Gunz::ApplyForcedScope(next.enabled && next.disableForcedScope);
+        Display::UpdateScreenSpaceShadows(next.enabled && next.disableScreenSpaceShadows);
+        WaterReflections::UpdateScreenSpaceReflections(next.enabled && next.disableScreenSpaceReflections);
         Display::UpdateCompositeDithering(next.enabled && next.disableCompositeDithering);
         return restartRequired;
     }

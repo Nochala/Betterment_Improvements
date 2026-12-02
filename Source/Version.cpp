@@ -1,5 +1,6 @@
 #include "../Headers/Version.h"
 #include "../Headers/Logger.h"
+#include "../Main/Headers/ShaderCaching.h"
 #include <windows.h>
 #include <winver.h>
 #include <cstdint>
@@ -161,6 +162,10 @@ namespace
             (gameVersion.full.empty() ? "unavailable" : gameVersion.full) +
             ", build=" + (gameVersion.build.empty() ? "unavailable" : gameVersion.build) +
             ", " + FormatIdentity(gameIdentity) + ".").c_str());
+
+        const char* graphicsApi = Main::ShaderCaching::GetConfiguredGraphicsApi();
+        Logger::Log((std::string("[VERSION] Graphics API: ") +
+            (graphicsApi ? graphicsApi : "unavailable") + " (system.xml).").c_str());
 
         LogAsiLoaders(gamePathLength != 0 && gamePathLength < MAX_PATH ? gamePath : L"");
 

@@ -341,6 +341,14 @@ namespace
             result.maxValue = GameplayFixes::maximumFramerateLimit;
             result.increment = 1.0f;
         }
+        else if (Same(key, L"ReduceColorCorrection"))
+        {
+            result.type = ValueType::Number;
+            result.maxValue = 100.0f;
+            result.increment = 10.0f;
+            result.value = std::to_wstring(GameplayFixes::ParseColorCorrectionReduction(value));
+            result.savedValue = result.value;
+        }
         else if (Same(value, L"true") || Same(value, L"false"))
             result.type = ValueType::Boolean;
         else
@@ -352,7 +360,7 @@ namespace
                 {
                     result.type = ValueType::Number;
                     result.minValue = -3.0f;
-                    result.maxValue = 3.0f;
+                    result.maxValue = 5.0f;
                     result.increment = 0.25f;
                 }
             }
@@ -384,7 +392,11 @@ namespace
             { L"Engine", L"OptimizeStreamingMemory", L"true" },
             { L"Engine", L"TextureStreamingStutterFix", L"true" },
             { L"Engine", L"ImproveTextureStreaming", L"true" },
+            { L"Engine", L"ScreenSpaceShadowFix", L"true" },
+            { L"Engine", L"ImproveShaderCaching", L"true" },
+            { L"Engine", L"ImprovePopulationStreaming", L"true" },
             { L"Engine", L"ExtendPedMemoryLimits", L"true" },
+            { L"Engine", L"ExtendWeaponLimits", L"true" },
             { L"Gameplay", L"DisableAutoAmmoPickup", L"true" },
             { L"Gameplay", L"DisableAutoHorseEquip", L"true" },
             { L"Gameplay", L"DisableAutoHorseHolster", L"true" },
@@ -405,7 +417,7 @@ namespace
             { L"Player", L"QuickLootAnimals", L"false" },
             { L"Weapons", L"DisableEmptyAutoReload", L"true" },
             { L"Weapons", L"DisableAutoReload", L"true" },
-            { L"Weapons", L"DisableDeadEyeAutoReload", L"true" },
+            { L"Weapons", L"DisableDeadEyeAutoReload", L"false" },
             { L"Weapons", L"DisableForcedScope", L"true" },
             { L"Weapons", L"DisableHitmarkers", L"false" },
             { L"Weapons", L"DisableReticleHighlighting", L"false" },
@@ -417,6 +429,10 @@ namespace
             { L"Visual", L"DisableVignette", L"false" },
             { L"Visual", L"DisableBloom", L"false" },
             { L"Visual", L"DisableChromaticAberration", L"false" },
+            { L"Visual", L"ReduceColorCorrection", L"60" },
+            { L"Visual", L"DisableFilmGrain", L"false" },
+            { L"Visual", L"DisableScreenSpaceShadows", L"false" },
+            { L"Visual", L"DisableScreenSpaceReflections", L"false" },
             { L"Visual", L"DisableCompositeDithering", L"false" },
             { L"Visual", L"EnableDLSSAutoExposure", L"false" },
             { L"Visual", L"FixFullscreenTabOut", L"true" },
@@ -470,6 +486,8 @@ namespace
             { L"Gameplay", L"FixHorseFollowBehavior", "HORSE" },
             { L"Gameplay", L"DisableHorseAutoJump", "HORSE" },
             { L"Gameplay", L"DisableHorseWhistleDistance", "HORSE" },
+            { L"Engine", L"ScreenSpaceShadowFix", "SHADER" },
+            { L"Engine", L"ImproveShaderCaching", "SHADER" },
             { L"Player", L"DisableFirstPersonAutoRun", "MOVEMENT" },
             { L"Player", L"QuickLootBodies", "LOOTING" },
             { L"Player", L"QuickLootAnimals", "LOOTING" },
@@ -488,6 +506,10 @@ namespace
             { L"Visual", L"DisableVignette", "Graphics" },
             { L"Visual", L"DisableBloom", "Graphics" },
             { L"Visual", L"DisableChromaticAberration", "Graphics" },
+            { L"Visual", L"ReduceColorCorrection", "Graphics" },
+            { L"Visual", L"DisableFilmGrain", "Graphics" },
+            { L"Visual", L"DisableScreenSpaceShadows", "Graphics" },
+            { L"Visual", L"DisableScreenSpaceReflections", "Graphics" },
             { L"Visual", L"DisableCompositeDithering", "Graphics" },
             { L"Visual", L"EnableDLSSAutoExposure", "DISPLAY" },
             { L"Visual", L"FixFullscreenTabOut", "DISPLAY" },
@@ -541,8 +563,6 @@ namespace
                     if (separator == std::wstring::npos || separator == 0)
                         continue;
                     const std::wstring key = setting.substr(0, separator);
-                    if (Same(section.name, L"Engine") && Same(key, L"ScreenSpaceShadowFix"))
-                        continue;
                     if ((!Same(section.name, L"Visual") || DefaultSettingValue(section.name, key) != nullptr) &&
                         !(Same(section.name, L"General") && (Same(key, L"Enabled") || Same(key, L"SettingsMenu"))))
                         section.entries.push_back(MakeEntry(key, setting.substr(separator + 1)));
@@ -574,6 +594,14 @@ namespace
                 {
                     const char* heading = SubcategoryName(section.name, entry.key);
                     return heading && std::strcmp(heading, "Graphics") == 0;
+                });
+            }
+            if (Same(section.name, L"Engine"))
+            {
+                std::stable_partition(section.entries.begin(), section.entries.end(), [&](const Entry& entry)
+                {
+                    const char* heading = SubcategoryName(section.name, entry.key);
+                    return !heading || std::strcmp(heading, "SHADER") != 0;
                 });
             }
             section.menuRows.reserve(section.entries.size() + 5);
@@ -935,14 +963,14 @@ namespace
         {
             switch (selected)
             {
-            case 0: return "Move the menu left or right. Save from the main menu.";
-            case 1: return "Move the menu up or down. Save from the main menu.";
-            case 2: return "Adjust the menu scale. Save from the main menu.";
-            case 3: return "Adjust the menu transparency. Save from the main menu.";
-            case fpsCounterRow: return "Show the FPS counter in the top-left corner. Save to keep this preference.";
-            case menuAudioRow: return "Enable or disable native menu sounds. Save to keep this preference.";
+            case 0: return "Move the menu left or right.";
+            case 1: return "Move the menu up or down.";
+            case 2: return "Adjust the menu scale.";
+            case 3: return "Adjust the menu transparency.";
+            case fpsCounterRow: return "Show the FPS counter in the top-left corner.";
+            case menuAudioRow: return "Enable or disable native menu sounds.";
             case menuDefaultsRow: return !actionStatus.empty() ? actionStatus :
-                "Restore the menu defaults. Save from the main menu.";
+                "Restore the menu defaults.";
             default: return {};
             }
         }
@@ -977,7 +1005,7 @@ namespace
         struct HelpText { const wchar_t* key; const char* description; };
         static constexpr HelpText help[] =
         {
-            { L"ScriptHookV2CrashFix", "Turns off ScriptHook V2 options in its INI. The Betterment launcher applies this before ScriptHook loads." },
+            { L"ScriptHookV2CrashFix", "Disables ScriptHookRDR2 V2's broken INI features. This does nothing when AB's ScriptHook is installed." },
             { L"Logging", "Writes general mod activity to the log file." },
             { L"DebugLogging", "Adds detailed debug information to the log." },
             { L"FramerateCap", "Limit the gameplay frame rate using Framerate Limit." },
@@ -992,11 +1020,15 @@ namespace
             { L"ExtendHeapLimits", "Raises engine heap limits to help prevent allocation failures." },
             { L"ExtendPackfileLimits", "Raises limits associated with loaded packfiles." },
             { L"ExtendPedMemoryLimits", "Expands memory limits used for pedestrian data." },
+            { L"ExtendWeaponLimits", "Raises weapon, component, and weapon model archetype capacities." },
             { L"ExtendStreamingPools", "Expands streaming request pools to reduce limit exhaustion." },
             { L"OptimizeStreamingMemory", "Enables streaming-memory optimizations." },
             { L"ExtendAssetPools", "Raises asset pool limits to help avoid exhaustion." },
             { L"TextureStreamingStutterFix", "Applies a fix targeting texture-streaming stutter." },
             { L"ImproveTextureStreaming", "Improves how textures are requested and streamed." },
+            { L"ScreenSpaceShadowFix", "Reduces shadow shimmering and popping near the edges of the screen." },
+            { L"ImproveShaderCaching", "Prefetches the active graphics API pipeline cache at startup." },
+            { L"ImprovePopulationStreaming", "Gives Story Mode population streaming a small budget increase." },
             { L"SkipIntroSplashes", "Skips the introductory splash screens at startup." },
             { L"SkipLegal", "Skips the legal splash screen at startup." },
             { L"SkipIntroSplashesAndLegal", "Skips introductory splash and legal screens." },
@@ -1007,6 +1039,10 @@ namespace
             { L"DisableVignette", "Disables vignette from weather and timecycle modifiers." },
             { L"DisableBloom", "Disables bloom from visual settings, weather, and timecycle modifiers." },
             { L"DisableChromaticAberration", "Disables color fringing from weather and timecycle modifiers." },
+            { L"ReduceColorCorrection", "Reduces weather and timecycle color correction. 0 keeps the original strength, 100 disables all color correction. Default is 60 for better visuals." },
+            { L"DisableFilmGrain", "Disables film grain from weather and timecycle modifiers. Visual difference is minimal due to visual preservation." },
+            { L"DisableScreenSpaceShadows", "Turns off directional screen-space shadow opacity live. Turn this off to restore the game values." },
+            { L"DisableScreenSpaceReflections", "Turns off screen-space reflections on water live. Turn this off to restore the game setting." },
             { L"DisableCompositeDithering", "Disables blue-noise dithering in the final composite. This may make color banding visible." },
             { L"CameraFOVOffset", "Adjusts the camera field-of-view offset." },
             { L"EnableDLSSAutoExposure", "Enables automatic exposure handling for DLSS." },
@@ -1204,6 +1240,13 @@ namespace
             firstVisibleRow = (std::min)(maxFirstRow, selectedRow - visibleRows + 1);
         if (grouped && selected == 0)
             firstVisibleRow = 0;
+        if (grouped && Same(section->name, L"Engine") && selected >= 0 &&
+            selected < static_cast<int>(section->entries.size()))
+        {
+            const char* heading = SubcategoryName(section->name, section->entries[selected].key);
+            if (heading && std::strcmp(heading, "SHADER") == 0)
+                firstVisibleRow = maxFirstRow;
+        }
         const int first = firstVisibleRow;
         const int last = (std::min)(count, first + visibleRows);
         if (!count)
@@ -1492,6 +1535,11 @@ namespace
                     return false;
                 value = GameplayFixes::defaultFramerateLimit;
             }
+            if (Same(entry.key, L"ReduceColorCorrection"))
+            {
+                const float steps = value / entry.increment;
+                value = (direction > 0 ? std::floor(steps) : std::ceil(steps)) * entry.increment;
+            }
             value = (std::max)(entry.minValue, (std::min)(entry.maxValue, value + direction * entry.increment));
             if (entry.increment >= 1.0f)
                 next = std::to_wstring(static_cast<int>(std::round(value)));
@@ -1561,13 +1609,6 @@ namespace
 
 namespace Main::ConfigMenu
 {
-    void DrawRestartNotice()
-    {
-        ScreenText("Restart Required", 0.05f, 0.11f, 0.42f, 255, 229, 176, true, false);
-        ScreenText("Restart RDR2 to apply the ScriptHook V2 settings.", 0.05f, 0.145f,
-            0.29f, 255, 250, 238, false, false);
-    }
-
     void Initialize(const std::wstring& iniPath, const GameplayFixes::Settings& settings)
     {
         configPath = iniPath;

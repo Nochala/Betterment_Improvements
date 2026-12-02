@@ -1,6 +1,7 @@
 #include "../Headers/Display.h"
 #include "../../Headers/Logger.h"
 #include <windows.h>
+#include <DirectXPackedVector.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -99,19 +100,62 @@ namespace
         }
     }
 
+    template <typename Bits, typename Scale>
+    struct IntensityOverride
+    {
+        Bits original = 0;
+        Bits applied = 0;
+
+        Bits Resolve(int reduction, Scale scale) const
+        {
+            if (reduction == 0)
+                return original;
+            constexpr auto magnitudeMask = (std::numeric_limits<Bits>::max)() >> 1;
+            if ((original & magnitudeMask) == 0)
+                return original;
+            if (reduction == 100)
+                return 0;
+            return scale(original, static_cast<float>(100 - reduction) / 100.0f);
+        }
+    };
+
+    std::uint16_t ScaleWeatherIntensity(std::uint16_t bits, float scale)
+    {
+        using namespace DirectX::PackedVector;
+        const auto value = XMConvertHalfToFloat(bits);
+        return std::isfinite(value) ? XMConvertFloatToHalf(value * scale) : bits;
+    }
+
+    std::uint32_t ScaleModifierIntensity(std::uint32_t bits, float scale)
+    {
+        float value = 0.0f;
+        std::memcpy(&value, &bits, sizeof(value));
+        if (std::isfinite(value))
+        {
+            value *= scale;
+            std::memcpy(&bits, &value, sizeof(bits));
+        }
+        return bits;
+    }
+
+    using WeatherIntensity = IntensityOverride<std::uint16_t, decltype(&ScaleWeatherIntensity)>;
+    using ModifierIntensity = IntensityOverride<std::uint32_t, decltype(&ScaleModifierIntensity)>;
+
     struct SavedIntensity
     {
         std::uintptr_t modifier;
         std::uint32_t nameHash;
-        ModifierValue value;
+        std::uint32_t field;
+        std::uint32_t secondary;
+        ModifierIntensity intensity;
         unsigned int lastSeen;
     };
 
     template <std::uint32_t... Hashes>
-    bool UpdateWeather(std::uintptr_t manager, const char* name, bool enabled, bool pending,
+    bool UpdateWeather(std::uintptr_t manager, const char* name, int reduction, bool pending,
         const std::array<std::uint32_t, sizeof...(Hashes)>& fields)
     {
-        if (!enabled && !pending)
+        if (!reduction && !pending)
             return false;
 
         constexpr std::size_t maxWeatherRecords = 64;
@@ -125,7 +169,7 @@ namespace
         struct WeatherSnapshot
         {
             std::uint32_t id;
-            std::array<std::array<std::uint16_t, keyframeCount>, sizeof...(Hashes)> intensity;
+            std::array<std::array<WeatherIntensity, keyframeCount>, sizeof...(Hashes)> intensity;
         };
 
         const auto base = manager - 0x04A96E80;
@@ -180,13 +224,10 @@ namespace
                     std::memcpy(&value, record.data() + offset, sizeof(value));
 
                     auto& snapshot = original.intensity[field][keyframe];
-                    const bool nonzero = (value & 0x7FFFu) != 0;
-                    if (!enabled && value != 0)
-                    {
-                        snapshot = 0;
-                        continue;
-                    }
-                    if (enabled ? !nonzero : snapshot == 0)
+                    if (value != snapshot.applied)
+                        snapshot = { value, value };
+                    const auto replacement = snapshot.Resolve(reduction, ScaleWeatherIntensity);
+                    if (replacement == value)
                         continue;
 
                     if (!verified)
@@ -215,10 +256,9 @@ namespace
                         (region.Protect & 0xFF) != PAGE_READWRITE)
                         continue;
 
-                    const std::uint16_t replacement = enabled ? 0 : snapshot;
                     if (ExchangeWeatherIntensity(address, value, replacement))
                     {
-                        snapshot = enabled ? value : 0;
+                        snapshot.applied = replacement;
                         ++changed;
                     }
                 }
@@ -228,31 +268,30 @@ namespace
         if (changed)
         {
             char message[128]{};
-            std::snprintf(message, sizeof(message), enabled ?
-                "[SUCCESS] %s: zeroed %u base-weather intensity values." :
-                "[SUCCESS] %s: restored %u base-weather intensity values.", name, changed);
+            std::snprintf(message, sizeof(message),
+                "[SUCCESS] %s: wrote %u base-weather values at %d%% reduction.", name, changed, reduction);
             Logger::Log(message);
         }
 
         for (const auto& weather : saved)
             for (const auto& field : weather.intensity)
-                for (const auto value : field)
-                    if (value)
+                for (const auto& value : field)
+                    if (value.original != value.applied)
                         return true;
         return false;
     }
 
 
     template <std::uint32_t... Hashes>
-    void UpdateEffect(const char* name, bool enabled)
+    void UpdateEffect(const char* name, int reduction)
     {
         static std::unordered_map<std::uintptr_t, SavedIntensity> saved;
-        static bool wasEnabled = false;
+        static int lastReduction = 0;
         static bool weatherPending = false;
         static unsigned int scan = 0;
-        if (!enabled && saved.empty() && !weatherPending)
+        if (!reduction && saved.empty() && !weatherPending)
         {
-            wasEnabled = false;
+            lastReduction = 0;
             return;
         }
 
@@ -272,9 +311,9 @@ namespace
 
         static ULONGLONG nextUpdate = 0;
         const auto now = GetTickCount64();
-        if (enabled == wasEnabled && now < nextUpdate)
+        if (reduction == lastReduction && now < nextUpdate)
             return;
-        wasEnabled = enabled;
+        lastReduction = reduction;
         nextUpdate = now + 2000;
 
         constexpr std::array<std::uint32_t, sizeof...(Hashes)> hashes{ Hashes... };
@@ -344,7 +383,7 @@ namespace
             Logger::Log(message);
         }
 
-        weatherPending = UpdateWeather<Hashes...>(manager, name, enabled, weatherPending, fields);
+        weatherPending = UpdateWeather<Hashes...>(manager, name, reduction, weatherPending, fields);
 
         static std::array<std::uintptr_t, 4096> modifiers{};
         RecordArray list{};
@@ -383,7 +422,7 @@ namespace
                 auto original = saved.find(address);
                 if (original != saved.end() &&
                     (original->second.modifier != modifiers[i] || original->second.nameHash != nameHash ||
-                        original->second.value.secondary != value.secondary))
+                        original->second.field != value.field || original->second.secondary != value.secondary))
                 {
                     saved.erase(original);
                     original = saved.end();
@@ -392,13 +431,16 @@ namespace
                 if (original != saved.end())
                     original->second.lastSeen = scan;
 
-                const bool nonzero = (value.intensity & 0x7FFFFFFFu) != 0;
-                if (!enabled && original != saved.end() && nonzero)
+                if (original != saved.end() && original->second.intensity.applied != value.intensity)
                 {
                     saved.erase(original);
-                    continue;
+                    original = saved.end();
                 }
-                if (enabled ? !nonzero : original == saved.end())
+
+                const ModifierIntensity intensity = original == saved.end() ?
+                    ModifierIntensity{ value.intensity, value.intensity } : original->second.intensity;
+                const auto replacement = intensity.Resolve(reduction, ScaleModifierIntensity);
+                if (replacement == value.intensity)
                     continue;
 
                 RecordArray currentList{};
@@ -416,23 +458,19 @@ namespace
                     break;
                 }
 
-                if (enabled)
+                const SavedIntensity snapshot{ modifiers[i], nameHash, value.field, value.secondary,
+                    { intensity.original, replacement }, scan };
+                auto [position, inserted] = saved.try_emplace(address, snapshot);
+                if (WriteIntensity(address, value, replacement))
                 {
-                    const SavedIntensity snapshot{ modifiers[i], nameHash, value, scan };
-                    auto [position, inserted] = saved.try_emplace(address, snapshot);
-                    if (WriteIntensity(address, value, 0))
-                    {
-                        position->second = snapshot;
-                        ++changed;
-                    }
-                    else if (inserted)
+                    if (replacement == intensity.original)
                         saved.erase(position);
-                }
-                else if (WriteIntensity(address, value, original->second.value.intensity))
-                {
-                    saved.erase(original);
+                    else
+                        position->second = snapshot;
                     ++changed;
                 }
+                else if (inserted)
+                    saved.erase(position);
             }
         }
 
@@ -452,13 +490,13 @@ namespace
         if (changed != 0)
         {
             char message[128]{};
-            std::snprintf(message, sizeof(message), enabled ?
-                "[SUCCESS] %s: zeroed intensity in %u loaded timecycle modifier records." :
-                "[SUCCESS] %s: restored intensity in %u loaded timecycle modifier records.", name, changed);
+            std::snprintf(message, sizeof(message),
+                "[SUCCESS] %s: wrote %u loaded modifier values at %d%% reduction.", name, changed, reduction);
             Logger::Log(message);
         }
     }
-    inline void UpdateBloomVisualSettings(bool enabled)
+    template <bool Bloom>
+    void UpdateVisualSettings(bool enabled)
     {
         struct Setting
         {
@@ -472,7 +510,7 @@ namespace
             bool saved = false;
         };
 
-        constexpr std::array<std::uint32_t, 26> hashes{
+        constexpr std::array<std::uint32_t, 26> bloomHashes{
             0xC9C3DC42, 0xE7D08433, 0xA4180F6E, 0x404E5357, 0x9892E071,
             0xF1B4434B, 0xB550DC1A, 0x126F7111, 0xC73347F8, 0x1024D58D,
             0x5124A371, 0x18FCF5EA, 0x9CD4F294, 0xDD606388, 0x13708671,
@@ -480,11 +518,18 @@ namespace
             0xFFB6177C, 0xD55E0C2A, 0x749BFD44, 0xDDB2912D, 0x1356EE18,
             0x90FC6A67
         };
-        constexpr std::size_t firstAiryColor = 5;
-        constexpr std::size_t airyColorCount = hashes.size() - firstAiryColor;
+        constexpr std::size_t airyColorCount = Bloom ? bloomHashes.size() - 5 : 0;
+        constexpr std::array<std::uint32_t, 1> grainHashes{ 0xD6CD68A4 };
+        const auto& hashes = [&]() -> const auto&
+        {
+            if constexpr (Bloom)
+                return bloomHashes;
+            else
+                return grainHashes;
+        }();
         static_assert(sizeof(Setting) == 8);
 
-        static std::array<Snapshot, hashes.size()> settings{};
+        static std::array<Snapshot, Bloom ? bloomHashes.size() : grainHashes.size()> settings{};
         static std::array<Snapshot, airyColorCount> colors{};
         static std::uintptr_t previousTable = 0;
         static bool pending = false;
@@ -512,11 +557,15 @@ namespace
         };
         std::uint8_t colorCode[sizeof(loadColors)]{};
         std::uint8_t settingCode[sizeof(readSetting)]{};
-        if (!Read(base + 0x0060B455, colorCode, sizeof(colorCode)) ||
-            std::memcmp(colorCode, loadColors, sizeof(colorCode)) != 0 ||
-            !Read(base + 0x00F2B3C4, settingCode, sizeof(settingCode)) ||
+        if (!Read(base + 0x00F2B3C4, settingCode, sizeof(settingCode)) ||
             std::memcmp(settingCode, readSetting, sizeof(settingCode)) != 0)
             return;
+        if constexpr (Bloom)
+        {
+            if (!Read(base + 0x0060B455, colorCode, sizeof(colorCode)) ||
+                std::memcmp(colorCode, loadColors, sizeof(colorCode)) != 0)
+                return;
+        }
 
         unsigned int changed = 0;
         const auto updateValue = [&](std::uintptr_t address, LONG current, Snapshot& snapshot)
@@ -585,13 +634,21 @@ namespace
         pending = std::any_of(settings.begin(), settings.end(), isSaved) ||
             std::any_of(colors.begin(), colors.end(), isSaved);
 
-        if (changed)
+        if (!changed)
+            return;
+        if constexpr (Bloom)
         {
             char message[128]{};
             std::snprintf(message, sizeof(message), enabled ?
                 "[SUCCESS] DisableBloom: zeroed %u visual settings and Airy bloom color values." :
                 "[SUCCESS] DisableBloom: restored %u visual settings and Airy bloom color values.", changed);
             Logger::Log(message);
+        }
+        else
+        {
+            Logger::Log(enabled ?
+                "[SUCCESS] DisableFilmGrain: zeroed misc.HDRNoiseStrengthMult." :
+                "[SUCCESS] DisableFilmGrain: restored misc.HDRNoiseStrengthMult.");
         }
     }
 
@@ -951,12 +1008,116 @@ namespace
 
 namespace Main::Display
 {
-    void UpdateTimecycleEffects(bool vignetteEnabled, bool bloomEnabled, bool chromaticAberrationEnabled)
+    void UpdateTimecycleEffects(bool vignetteEnabled, bool bloomEnabled, bool chromaticAberrationEnabled,
+        bool filmGrainEnabled, int colorCorrectionReduction)
     {
-        UpdateEffect<0xC51C8494>("DisableVignette", vignetteEnabled);
-        UpdateEffect<0x5023E4B8, 0x2598D888>("DisableBloom", bloomEnabled);
-        UpdateBloomVisualSettings(bloomEnabled);
-        UpdateEffect<0xB0709481, 0xBC790EB8>("DisableChromaticAberration", chromaticAberrationEnabled);
+        UpdateEffect<0xC51C8494>("DisableVignette", vignetteEnabled ? 100 : 0);
+        UpdateEffect<0x5023E4B8, 0x2598D888>("DisableBloom", bloomEnabled ? 100 : 0);
+        UpdateVisualSettings<true>(bloomEnabled);
+        UpdateEffect<0xB0709481, 0xBC790EB8>("DisableChromaticAberration", chromaticAberrationEnabled ? 100 : 0);
+        UpdateEffect<0x55B54020>("ReduceColorCorrection", colorCorrectionReduction);
+        UpdateEffect<0xAA4D2860>("DisableFilmGrain", filmGrainEnabled ? 100 : 0);
+        UpdateVisualSettings<false>(filmGrainEnabled);
+    }
+
+    void UpdateScreenSpaceShadows(bool disabled)
+    {
+        constexpr std::array<std::uintptr_t, 3> opacityOffsets{ 0xDE0, 0xE08, 0xE30 };
+        static std::array<LONG, opacityOffsets.size()> saved{};
+        static bool lastDisabled = false;
+        static ULONGLONG nextCheck = 0;
+        if (!disabled && std::all_of(saved.begin(), saved.end(), [](LONG value) { return value == 0; }))
+        {
+            lastDisabled = false;
+            return;
+        }
+
+        const auto now = GetTickCount64();
+        if (disabled == lastDisabled && now < nextCheck)
+            return;
+        lastDisabled = disabled;
+        nextCheck = now + 250;
+
+        static const auto shadowSettings = []() -> std::uintptr_t
+        {
+            if (!FindManager())
+                return 0;
+            const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+            constexpr std::uint8_t applyQuality[]{
+                0xF3, 0x0F, 0x10, 0x4B, 0x40, 0x48, 0x8D, 0x0D, 0x5C, 0x2F, 0xB0, 0x03,
+                0xE8, 0xBF, 0xF3, 0x07, 0x00
+            };
+            constexpr std::uint8_t writeOpacity[]{
+                0xF3, 0x0F, 0x11, 0x49, 0x10, 0x48, 0x83, 0xC1, 0x28, 0x49, 0x83, 0xE8, 0x01, 0x75, 0x85, 0xC3
+            };
+            constexpr std::uint8_t readPedOpacity[]{ 0xF3, 0x44, 0x0F, 0x59, 0xAF, 0x30, 0x0E, 0x00, 0x00 };
+            const auto matches = [base](std::uintptr_t rva, const auto& expected)
+            {
+                std::uint8_t actual[sizeof(expected)]{};
+                return Read(base + rva, actual, sizeof(actual)) &&
+                    std::memcmp(actual, expected, sizeof(actual)) == 0;
+            };
+            if (!matches(0x00568F78, applyQuality) || !matches(0x005E83D4, writeOpacity) ||
+                !matches(0x005EEE43, readPedOpacity))
+                return 0;
+            return base + 0x0406BEE0;
+        }();
+        if (!shadowSettings)
+        {
+            static bool warned = false;
+            if (!warned)
+            {
+                Logger::Log("[WARNING] DisableScreenSpaceShadows: directional shadow settings could not be validated.");
+                warned = true;
+            }
+            return;
+        }
+
+        static bool accessWarning = false;
+        bool inaccessible = false;
+        unsigned int changed = 0;
+        for (std::size_t i = 0; i < opacityOffsets.size(); ++i)
+        {
+            const auto address = shadowSettings + opacityOffsets[i];
+            LONG current = 0;
+            MEMORY_BASIC_INFORMATION region{};
+            const auto queried = VirtualQuery(reinterpret_cast<const void*>(address), &region, sizeof(region));
+            const auto protection = region.Protect & 0xFF;
+            if (!queried || region.State != MEM_COMMIT || (region.Protect & PAGE_GUARD) ||
+                (protection != PAGE_READWRITE && protection != PAGE_EXECUTE_READWRITE) ||
+                !Read(address, &current, sizeof(current)))
+            {
+                inaccessible = true;
+                continue;
+            }
+
+            float opacity = 0.0f;
+            std::memcpy(&opacity, &current, sizeof(opacity));
+            if (!disabled && current != 0)
+                saved[i] = 0;
+            if (disabled ? !std::isfinite(opacity) || opacity <= 0.0f : saved[i] == 0)
+                continue;
+
+            auto* value = reinterpret_cast<volatile LONG*>(address);
+            if (InterlockedCompareExchange(value, disabled ? 0 : saved[i], current) != current)
+                continue;
+
+            saved[i] = disabled ? current : 0;
+            ++changed;
+        }
+
+        if (inaccessible && !accessWarning)
+            Logger::Log("[WARNING] DisableScreenSpaceShadows: one or more directional shadow opacity values are inaccessible; will retry.");
+        accessWarning = inaccessible;
+
+        if (changed)
+        {
+            char message[128]{};
+            std::snprintf(message, sizeof(message), disabled ?
+                "[SUCCESS] DisableScreenSpaceShadows: zeroed %u directional shadow opacity values." :
+                "[SUCCESS] DisableScreenSpaceShadows: restored %u directional shadow opacity values.", changed);
+            Logger::Log(message);
+        }
     }
 
     void UpdateCompositeDithering(bool enabled)
@@ -1100,7 +1261,7 @@ namespace Main::Display
         if (!std::isfinite(fovOffset))
             fovOffset = 0.0f;
 
-        const float offset = std::clamp(fovOffset, -3.0f, 3.0f);
+        const float offset = std::clamp(fovOffset, -5.0f, 10.0f);
         runtimeFovReady = InstallCameraFovHook();
         if (!runtimeFovReady)
         {
@@ -1135,7 +1296,7 @@ namespace Main::Display
     {
         if (!std::isfinite(offset))
             return;
-        offset = std::clamp(offset, -3.0f, 3.0f);
+        offset = std::clamp(offset, -5.0f, 10.0f);
         if (!runtimeFovReady)
         {
             Logger::Log("[WARNING] CameraFOVOffset: live FOV hook is unavailable.");

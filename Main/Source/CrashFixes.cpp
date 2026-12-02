@@ -8,7 +8,9 @@
 #include <cstdio>
 #include <cwchar>
 #include <atomic>
+#include <chrono>
 #include <limits>
+#include <type_traits>
 #include <d3d12.h>
 #include <dxgi.h>
 #include <dxgi1_4.h>
@@ -858,6 +860,82 @@ namespace
     using GFXCreateSwapCompositionFunction = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*,
         const DXGI_SWAP_CHAIN_DESC1*, IDXGIOutput*, IDXGISwapChain1**);
 
+    std::atomic<int> framerateLimit{ 0 };
+    thread_local bool insideDXGIPresent = false;
+
+    struct FramePacer
+    {
+        using Clock = std::chrono::steady_clock;
+        using TimerTicks = std::chrono::duration<long long, std::ratio<1, 10000000>>;
+        Clock::time_point lastSubmission{};
+        const void* lastTarget = nullptr;
+        HANDLE timer = nullptr;
+        bool triedTimer = false;
+        int lastLimit = 0;
+
+        ~FramePacer()
+        {
+            if (timer)
+                CloseHandle(timer);
+        }
+
+        void Wait(const void* target)
+        {
+            const int limit = framerateLimit.load(std::memory_order_relaxed);
+            if (!limit)
+            {
+                lastLimit = 0;
+                return;
+            }
+
+            if (limit == lastLimit && target == lastTarget)
+            {
+                const auto interval = std::chrono::ceil<Clock::duration>(std::chrono::duration<double>(1.0 / limit));
+                const auto deadline = lastSubmission + interval;
+                auto remaining = deadline - Clock::now();
+                constexpr auto spinMargin = std::chrono::microseconds(250);
+                if (remaining > spinMargin)
+                {
+                    if (!triedTimer)
+                    {
+                        timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                            TIMER_MODIFY_STATE | SYNCHRONIZE);
+                        triedTimer = true;
+                    }
+                    if (timer)
+                    {
+                        LARGE_INTEGER due{};
+                        due.QuadPart = -std::chrono::ceil<TimerTicks>(remaining - spinMargin).count();
+                        if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE))
+                            WaitForSingleObject(timer, INFINITE);
+                    }
+                }
+
+                while ((remaining = deadline - Clock::now()) > Clock::duration::zero())
+                {
+                    if (framerateLimit.load(std::memory_order_relaxed) != limit)
+                        break;
+                    if (remaining > std::chrono::milliseconds(1))
+                        SwitchToThread();
+                    else
+                        YieldProcessor();
+                }
+            }
+
+            lastSubmission = Clock::now();
+            lastTarget = target;
+            lastLimit = limit;
+        }
+    };
+
+    void PaceDXGIPresent(IDXGISwapChain* chain, UINT flags)
+    {
+        if (flags & DXGI_PRESENT_TEST)
+            return;
+        thread_local FramePacer pacer;
+        pacer.Wait(chain);
+    }
+
     void GFXPresentBegin()
     {
         InterlockedExchange64(&gfxLastPresentStartTick, static_cast<LONG64>(GetTickCount64()));
@@ -878,10 +956,18 @@ namespace
         const auto original = GFXDXGIOriginal<GFXPresentFunction>(chain, 8);
         if (!original)
             return E_FAIL;
-        GFXPresentBegin();
+        if (insideDXGIPresent)
+            return original(chain, sync, flags);
+        insideDXGIPresent = true;
+        PaceDXGIPresent(chain, flags);
+        const bool diagnostics = gfxDiagnosticsHooksEnabled.load();
+        if (diagnostics)
+            GFXPresentBegin();
         const HRESULT result = original(chain, sync, flags);
-        GFXPresentEnd();
-        if (FAILED(result) && InterlockedIncrement(&gfxDXGIPresentFailures) <= 20)
+        if (diagnostics)
+            GFXPresentEnd();
+        insideDXGIPresent = false;
+        if (diagnostics && FAILED(result) && InterlockedIncrement(&gfxDXGIPresentFailures) <= 20)
         {
             GFXReportDXGIPresent("Present FAILED", chain, result, sync, flags);
             if (result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET ||
@@ -897,10 +983,18 @@ namespace
         const auto original = GFXDXGIOriginal<GFXPresent1Function>(chain, 22);
         if (!original)
             return E_FAIL;
-        GFXPresentBegin();
+        if (insideDXGIPresent)
+            return original(chain, sync, flags, parameters);
+        insideDXGIPresent = true;
+        PaceDXGIPresent(chain, flags);
+        const bool diagnostics = gfxDiagnosticsHooksEnabled.load();
+        if (diagnostics)
+            GFXPresentBegin();
         const HRESULT result = original(chain, sync, flags, parameters);
-        GFXPresentEnd();
-        if (FAILED(result) && InterlockedIncrement(&gfxDXGIPresentFailures) <= 20)
+        if (diagnostics)
+            GFXPresentEnd();
+        insideDXGIPresent = false;
+        if (diagnostics && FAILED(result) && InterlockedIncrement(&gfxDXGIPresentFailures) <= 20)
         {
             GFXReportDXGIPresent("Present1 FAILED", chain, result, sync, flags);
             if (result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET ||
@@ -981,30 +1075,34 @@ namespace
     {
         if (!chain)
             return;
+        const bool diagnostics = gfxDiagnosticsHooksEnabled.load();
         const LONG count = InterlockedIncrement(&gfxDXGISwapChainCreates);
         IDXGISwapChain3* chain3 = nullptr;
         IDXGISwapChain2* chain2 = nullptr;
         IDXGISwapChain1* chain1 = nullptr;
-        if (SUCCEEDED(chain->QueryInterface(__uuidof(IDXGISwapChain3),
+        if (diagnostics && SUCCEEDED(chain->QueryInterface(__uuidof(IDXGISwapChain3),
             reinterpret_cast<void**>(&chain3))) && chain3)
         {
             GFXPatchDXGIVTable(chain3, 39, reinterpret_cast<void*>(&GFXDXGIResize1));
             GFXPatchDXGIVTable(chain3, 22, reinterpret_cast<void*>(&GFXDXGIPresent1));
         }
-        if (SUCCEEDED(chain->QueryInterface(__uuidof(IDXGISwapChain2),
+        if (diagnostics && SUCCEEDED(chain->QueryInterface(__uuidof(IDXGISwapChain2),
             reinterpret_cast<void**>(&chain2))) && chain2)
             GFXPatchDXGIVTable(chain2, 31, reinterpret_cast<void*>(&GFXDXGISetLatency));
         if (SUCCEEDED(chain->QueryInterface(__uuidof(IDXGISwapChain1),
             reinterpret_cast<void**>(&chain1))) && chain1)
             GFXPatchDXGIVTable(chain1, 22, reinterpret_cast<void*>(&GFXDXGIPresent1));
         GFXPatchDXGIVTable(chain, 8, reinterpret_cast<void*>(&GFXDXGIPresent));
-        GFXPatchDXGIVTable(chain, 13, reinterpret_cast<void*>(&GFXDXGIResize));
-        GFXPatchDXGIVTable(chain, 10, reinterpret_cast<void*>(&GFXDXGIFullscreen));
-        GFXPatchDXGIVTable(chain, 14, reinterpret_cast<void*>(&GFXDXGIResizeTarget));
-        DXGI_SWAP_CHAIN_DESC desc = {};
-        const HRESULT result = chain->GetDesc(&desc);
-        if (count <= 12)
+        if (diagnostics)
         {
+            GFXPatchDXGIVTable(chain, 13, reinterpret_cast<void*>(&GFXDXGIResize));
+            GFXPatchDXGIVTable(chain, 10, reinterpret_cast<void*>(&GFXDXGIFullscreen));
+            GFXPatchDXGIVTable(chain, 14, reinterpret_cast<void*>(&GFXDXGIResizeTarget));
+        }
+        if (diagnostics && count <= 12)
+        {
+            DXGI_SWAP_CHAIN_DESC desc = {};
+            const HRESULT result = chain->GetDesc(&desc);
             GFXReportDXGIStatus(source, chain, result,
                 SUCCEEDED(result) ? desc.BufferCount : 0,
                 SUCCEEDED(result) ? desc.BufferDesc.Width : 0,
@@ -1277,19 +1375,267 @@ namespace
         return original ? original(process, code) : FALSE;
     }
 
+#include "../Shaders/ScreenSpaceShadowShaders.inl"
+
+    constexpr std::size_t d3d12CreatePipelineStateSlot = 47;
+    using GFXCreatePipelineStateFunction = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device2*,
+        const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**);
+
+    template<typename T>
+    struct alignas(void*) GFXPipelineSubobject
+    {
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
+        T data;
+    };
+
+    struct GFXShadowShader
+    {
+        std::size_t originalSize;
+        std::uint64_t hash;
+        D3D12_SHADER_BYTECODE replacement;
+        const char* name;
+    };
+
+    const GFXShadowShader gfxShadowShaders[]{
+        { 9792, 0x0a03c54094bea566ull, { shadowShaderDX12_9792, sizeof(shadowShaderDX12_9792) }, "FarShadows_Terrain" },
+        { 13572, 0xd06ffa669463bed1ull, { shadowShaderDX12_13572, sizeof(shadowShaderDX12_13572) }, "Terrain_CSM_ST_BOX3x3" },
+        { 13696, 0xa01a0fc1852dc656ull, { shadowShaderDX12_8EB57953, sizeof(shadowShaderDX12_8EB57953) }, "Terrain_CSM_ST_BOX4x4" },
+        { 14272, 0xb751fc7b6089236cull, { shadowShaderDX12_E41226C9, sizeof(shadowShaderDX12_E41226C9) }, "Terrain_CSM_ST_CUBIC" },
+        { 15972, 0x083f10e042b8a7a0ull, { shadowShaderDX12_5F9E4100, sizeof(shadowShaderDX12_5F9E4100) }, "Terrain_CSM_ST_DITHER16_RPDB" },
+        { 12880, 0xa076c597f1ec5298ull, { shadowShaderDX12_1380DE6D, sizeof(shadowShaderDX12_1380DE6D) }, "Terrain_CSM_ST_DITHER2_LINEAR" },
+        { 12912, 0x80ea070b05f3aeeeull, { shadowShaderDX12_87F9FCF1, sizeof(shadowShaderDX12_87F9FCF1) }, "Terrain_CSM_ST_ESM" },
+        { 12040, 0xb565276dfb6e3aa9ull, { shadowShaderDX12_1683402C, sizeof(shadowShaderDX12_1683402C) }, "Terrain_CSM_ST_HIGHRES_BOX4x4" },
+        { 12376, 0xc73a1356204d166aull, { shadowShaderDX12_1DD4C0B8, sizeof(shadowShaderDX12_1DD4C0B8) }, "Terrain_CSM_ST_POINT" },
+        { 15524, 0xfe698e334a550a4bull, { shadowShaderDX12_C1890A46, sizeof(shadowShaderDX12_C1890A46) }, "Terrain_CSM_ST_POISSON16_RPDB_GNORM" },
+        { 13984, 0x5bbec63f2ae27e40ull, { shadowShaderDX12_CF6FD581, sizeof(shadowShaderDX12_CF6FD581) }, "Terrain_CSM_ST_POISSON16" },
+        { 25728, 0x6fc233592419bf8bull, { shadowShaderDX12_C2FB872F, sizeof(shadowShaderDX12_C2FB872F) }, "Terrain_CSM_ST_SOFT16" },
+        { 41164, 0x3e18f3406e860329ull, { shadowShaderDX12_AA9F807D, sizeof(shadowShaderDX12_AA9F807D) }, "Terrain_CSM_ST_SOFT32" },
+        { 18400, 0xeba5e37606dcb500ull, { shadowShaderDX12_0B181031, sizeof(shadowShaderDX12_0B181031) }, "Terrain_CSM_ST_SOFT8" },
+    };
+    constexpr std::size_t gfxShadowShaderCount = std::extent_v<decltype(gfxShadowShaders)>;
+    static_assert(gfxShadowShaderCount <= 64);
+
+    unsigned int GFXFindShadowPixelShader(const D3D12_SHADER_BYTECODE& shader)
+    {
+        if (!shader.pShaderBytecode)
+            return 0;
+
+        bool hashed = false;
+        std::uint64_t hash = 14695981039346656037ull;
+        for (std::size_t i = 0; i < gfxShadowShaderCount; ++i)
+        {
+            const auto& entry = gfxShadowShaders[i];
+            if (entry.originalSize != shader.BytecodeLength)
+                continue;
+            if (!hashed)
+            {
+                const auto* bytes = static_cast<const std::uint8_t*>(shader.pShaderBytecode);
+                if (std::memcmp(bytes, "DXBC", 4) != 0)
+                    return 0;
+                for (std::size_t j = 0; j < shader.BytecodeLength; ++j)
+                    hash = (hash ^ bytes[j]) * 1099511628211ull;
+                hashed = true;
+            }
+            if (entry.hash == hash)
+                return static_cast<unsigned int>(i + 1);
+        }
+        return 0;
+    }
+
+    constexpr std::uintptr_t shadowD3D12DeviceRva = 0x0571B570;
+    constexpr std::uintptr_t shadowD3D12LibraryRva = 0x05724168;
+    constexpr std::uintptr_t shadowD3D12PipelineIidRva = 0x0362C130;
+    constexpr std::size_t shadowStreamCapacity = 4096;
+
+    template<typename Function, typename Interface>
+    Function GFXGetComMethod(Interface* object, std::size_t slot)
+    {
+        return reinterpret_cast<Function>((*reinterpret_cast<void***>(object))[slot]);
+    }
+
+    template<typename Interface>
+    Interface* GFXReadShadowInterface(std::uintptr_t rva)
+    {
+        Interface* object = nullptr;
+        const auto* base = reinterpret_cast<const std::uint8_t*>(GetModuleHandleW(nullptr));
+        std::memcpy(&object, base + rva, sizeof(object));
+        return object;
+    }
+
+    unsigned int GFXPrepareShadowStream(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, std::uint8_t* modifiedStream)
+    {
+        if (!desc || !desc->pPipelineStateSubobjectStream || !desc->SizeInBytes ||
+            desc->SizeInBytes > shadowStreamCapacity)
+            return 0;
+
+        constexpr std::size_t subobjectSizes[] = {
+            sizeof(GFXPipelineSubobject<ID3D12RootSignature*>),
+            sizeof(GFXPipelineSubobject<D3D12_SHADER_BYTECODE>),
+            sizeof(GFXPipelineSubobject<D3D12_SHADER_BYTECODE>),
+            sizeof(GFXPipelineSubobject<D3D12_SHADER_BYTECODE>),
+            sizeof(GFXPipelineSubobject<D3D12_SHADER_BYTECODE>),
+            sizeof(GFXPipelineSubobject<D3D12_SHADER_BYTECODE>),
+            sizeof(GFXPipelineSubobject<D3D12_SHADER_BYTECODE>),
+            sizeof(GFXPipelineSubobject<D3D12_STREAM_OUTPUT_DESC>),
+            sizeof(GFXPipelineSubobject<D3D12_BLEND_DESC>),
+            sizeof(GFXPipelineSubobject<UINT>),
+            sizeof(GFXPipelineSubobject<D3D12_RASTERIZER_DESC>),
+            sizeof(GFXPipelineSubobject<D3D12_DEPTH_STENCIL_DESC>),
+            sizeof(GFXPipelineSubobject<D3D12_INPUT_LAYOUT_DESC>),
+            sizeof(GFXPipelineSubobject<D3D12_INDEX_BUFFER_STRIP_CUT_VALUE>),
+            sizeof(GFXPipelineSubobject<D3D12_PRIMITIVE_TOPOLOGY_TYPE>),
+            sizeof(GFXPipelineSubobject<D3D12_RT_FORMAT_ARRAY>),
+            sizeof(GFXPipelineSubobject<DXGI_FORMAT>),
+            sizeof(GFXPipelineSubobject<DXGI_SAMPLE_DESC>),
+            sizeof(GFXPipelineSubobject<UINT>),
+            sizeof(GFXPipelineSubobject<D3D12_CACHED_PIPELINE_STATE>),
+            sizeof(GFXPipelineSubobject<D3D12_PIPELINE_STATE_FLAGS>),
+            sizeof(GFXPipelineSubobject<D3D12_DEPTH_STENCIL_DESC1>),
+            sizeof(GFXPipelineSubobject<D3D12_VIEW_INSTANCING_DESC>),
+            0,
+            sizeof(GFXPipelineSubobject<D3D12_SHADER_BYTECODE>),
+            sizeof(GFXPipelineSubobject<D3D12_SHADER_BYTECODE>),
+            sizeof(GFXPipelineSubobject<D3D12_DEPTH_STENCIL_DESC2>),
+            sizeof(GFXPipelineSubobject<D3D12_RASTERIZER_DESC1>),
+            sizeof(GFXPipelineSubobject<D3D12_RASTERIZER_DESC2>),
+        };
+        static_assert(sizeof(subobjectSizes) / sizeof(subobjectSizes[0]) ==
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MAX_VALID);
+
+        const auto* bytes = static_cast<const std::uint8_t*>(desc->pPipelineStateSubobjectStream);
+        const auto size = desc->SizeInBytes;
+        std::size_t pixelShaderOffset = size;
+        std::size_t cacheOffset = size;
+        unsigned int variant = 0;
+        for (std::size_t offset = 0; offset < size;)
+        {
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type{};
+            if (size - offset < sizeof(type))
+                return 0;
+            std::memcpy(&type, bytes + offset, sizeof(type));
+            const auto index = static_cast<unsigned int>(type);
+            if (index >= D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MAX_VALID || !subobjectSizes[index] ||
+                subobjectSizes[index] > size - offset)
+                return 0;
+
+            if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS)
+            {
+                D3D12_SHADER_BYTECODE shader{};
+                pixelShaderOffset = offset + offsetof(GFXPipelineSubobject<D3D12_SHADER_BYTECODE>, data);
+                std::memcpy(&shader, bytes + pixelShaderOffset, sizeof(shader));
+                variant = GFXFindShadowPixelShader(shader);
+                if (!variant)
+                    return 0;
+            }
+            else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO)
+                cacheOffset = offset + offsetof(GFXPipelineSubobject<D3D12_CACHED_PIPELINE_STATE>, data);
+            offset += subobjectSizes[index];
+        }
+        if (!variant)
+            return 0;
+
+        const auto& replacement = gfxShadowShaders[variant - 1].replacement;
+        std::memcpy(modifiedStream, bytes, size);
+        std::memcpy(modifiedStream + pixelShaderOffset, &replacement, sizeof(replacement));
+        if (cacheOffset != size)
+        {
+            const D3D12_CACHED_PIPELINE_STATE emptyCache{};
+            std::memcpy(modifiedStream + cacheOffset, &emptyCache, sizeof(emptyCache));
+        }
+        return variant;
+    }
+
+    void GFXReportShadowPipeline(unsigned int variant, HRESULT result, void** output)
+    {
+        if (FAILED(result))
+        {
+            static std::atomic<bool> warned{ false };
+            if (!warned.exchange(true))
+                Logger::Log("[WARNING] ScreenSpaceShadowFix: DX12 rejected a replacement; using the original pipeline.");
+            return;
+        }
+        if (!output || !*output)
+            return;
+        static std::atomic<std::uint64_t> reported{ 0 };
+        const auto bit = std::uint64_t{ 1 } << (variant - 1);
+        if ((reported.fetch_or(bit) & bit) == 0)
+        {
+            char message[160]{};
+            std::snprintf(message, sizeof(message),
+                "[SUCCESS] ScreenSpaceShadowFix: DX12 replaced %s (%zu bytes).",
+                gfxShadowShaders[variant - 1].name, gfxShadowShaders[variant - 1].originalSize);
+            Logger::Log(message);
+        }
+    }
+
+    HRESULT STDMETHODCALLTYPE GFXCreateShadowPipelineState(ID3D12Device2* device,
+        const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID iid, void** output)
+    {
+        const auto original = GFXGetComMethod<GFXCreatePipelineStateFunction>(device, d3d12CreatePipelineStateSlot);
+        if (screenSpaceShadowFixEnabled.load() && output &&
+            !GFXReadShadowInterface<ID3D12PipelineLibrary1>(shadowD3D12LibraryRva))
+        {
+            alignas(void*) std::uint8_t bytes[shadowStreamCapacity];
+            const auto variant = GFXPrepareShadowStream(desc, bytes);
+            if (variant)
+            {
+                const D3D12_PIPELINE_STATE_STREAM_DESC modified{ desc->SizeInBytes, bytes };
+                const auto result = original(device, &modified, iid, output);
+                GFXReportShadowPipeline(variant, result, output);
+                if (SUCCEEDED(result) && *output)
+                    return result;
+            }
+        }
+        return original(device, desc, iid, output);
+    }
+
+    HRESULT STDMETHODCALLTYPE GFXLoadShadowPipeline(ID3D12PipelineLibrary1* library, LPCWSTR name,
+        const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID iid, void** output)
+    {
+        using LoadPipeline = HRESULT(STDMETHODCALLTYPE*)(ID3D12PipelineLibrary1*, LPCWSTR,
+            const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**);
+        const auto original = GFXGetComMethod<LoadPipeline>(library, 13);
+        if (screenSpaceShadowFixEnabled.load() && output)
+        {
+            alignas(void*) std::uint8_t bytes[shadowStreamCapacity];
+            const auto variant = GFXPrepareShadowStream(desc, bytes);
+            if (variant)
+            {
+                auto* device = GFXReadShadowInterface<ID3D12Device2>(shadowD3D12DeviceRva);
+                if (device)
+                {
+                    const auto create = GFXGetComMethod<GFXCreatePipelineStateFunction>(device, d3d12CreatePipelineStateSlot);
+                    const D3D12_PIPELINE_STATE_STREAM_DESC modified{ desc->SizeInBytes, bytes };
+                    const auto result = create(device, &modified, iid, output);
+                    GFXReportShadowPipeline(variant, result, output);
+                    if (SUCCEEDED(result) && *output)
+                        return result;
+                }
+            }
+        }
+        return original(library, name, desc, iid, output);
+    }
+
+    bool GFXInstallDX12ShadowCallsites();
+    void GFXRemoveDX12ShadowCallsites();
+
     HRESULT WINAPI GFXInterceptD3D12CreateDevice(IUnknown* adapter, D3D_FEATURE_LEVEL level,
         REFIID iid, void** output)
     {
         const auto original = gfxOriginalCreateD3D12Device.load();
         if (!original)
             return E_FAIL;
-        InterlockedIncrement(&gfxD3D12CreateCount);
-        if (InterlockedCompareExchange(&gfxDredConfigured, 0, 0) == 0)
-            GFXConfigureDRED();
+        const bool diagnostics = gfxDiagnosticsHooksEnabled.load();
+        if (diagnostics)
+        {
+            InterlockedIncrement(&gfxD3D12CreateCount);
+            if (InterlockedCompareExchange(&gfxDredConfigured, 0, 0) == 0)
+                GFXConfigureDRED();
+        }
         const HRESULT result = original(adapter, level, iid, output);
-        if (FAILED(result))
+        if (diagnostics && FAILED(result))
             GFXReportAPIResult("D3D12CreateDevice", result);
-        if (SUCCEEDED(result) && output && *output &&
+        if (diagnostics && SUCCEEDED(result) && output && *output &&
             InterlockedCompareExchangePointer(&gfxTrackedD3DDevice, nullptr, nullptr) == nullptr)
         {
             ID3D12Device* device = nullptr;
@@ -1428,6 +1774,11 @@ namespace
         const auto original = gfxOriginalVkQueuePresent.load();
         if (!original)
             return -3;
+        if (info)
+        {
+            thread_local FramePacer pacer;
+            pacer.Wait(queue);
+        }
         const std::int32_t result = original(queue, info);
         if (result == 0 || result == 1000001003)
         {
@@ -1455,8 +1806,6 @@ namespace
             GFXReportAPIResult("vkAcquireNextImageKHR", result);
         return result;
     }
-
-#include "ScreenSpaceShadowShaders.inl"
 
     std::int32_t WINAPI InterceptShadowCreateShaderModule(void* device, const ShadowShaderModuleCreateInfo* info,
         const void* allocator, void** module)
@@ -1534,9 +1883,11 @@ namespace
             return reinterpret_cast<FARPROC>(&InterceptShadowCreateShaderModule);
         }
         const bool diagnosticsEnabled = gfxDiagnosticsHooksEnabled.load();
-        if ((diagnosticsEnabled || screenSpaceShadowFixEnabled.load()) && std::strcmp(name, "vkQueuePresentKHR") == 0)
+        if (std::strcmp(name, "vkQueuePresentKHR") == 0)
         {
-            gfxOriginalVkQueuePresent.store(reinterpret_cast<GFXVulkanPresentFunction>(address));
+            const auto original = reinterpret_cast<GFXVulkanPresentFunction>(address);
+            if (original != &GFXInterceptVkQueuePresent)
+                gfxOriginalVkQueuePresent.store(original);
             return reinterpret_cast<FARPROC>(&GFXInterceptVkQueuePresent);
         }
         if (!diagnosticsEnabled)
@@ -1587,14 +1938,16 @@ namespace
             return address;
         if (module == GetModuleHandleW(L"vulkan-1.dll"))
             return GFXWrapVulkanFunction(name, address);
-        if (!gfxDiagnosticsHooksEnabled.load())
-            return address;
-        if (module == GetModuleHandleW(L"d3d12.dll") &&
+        const bool diagnostics = gfxDiagnosticsHooksEnabled.load();
+        if (diagnostics && module == GetModuleHandleW(L"d3d12.dll") &&
             std::strcmp(name, "D3D12CreateDevice") == 0)
         {
             gfxOriginalCreateD3D12Device.store(reinterpret_cast<GFXCreateD3D12DeviceFunction>(address));
-            WriteGFXTrace("[DX12] D3D12CreateDevice resolved through RDR2.exe GetProcAddress.\r\n");
-            GFXFlushTrace();
+            if (diagnostics)
+            {
+                WriteGFXTrace("[DX12] D3D12CreateDevice resolved through RDR2.exe GetProcAddress.\r\n");
+                GFXFlushTrace();
+            }
             return reinterpret_cast<FARPROC>(&GFXInterceptD3D12CreateDevice);
         }
         if (module == GetModuleHandleW(L"dxgi.dll"))
@@ -2060,23 +2413,38 @@ namespace Main::CrashFixes
         }
     }
 
+    void InitializeFramerateCap(int fps)
+    {
+        SetFramerateLimit(fps);
+        if (!gfxImports[0].slot && !GFXInstallImportHooks(true))
+            Logger::Log("[WARNING] Framerate Cap: presentation lookup hook could not be installed.");
+    }
+
+    void SetFramerateLimit(int fps)
+    {
+        framerateLimit.store(fps, std::memory_order_relaxed);
+    }
+
     void InitializeScreenSpaceShadowFix(bool enabled)
     {
         if (!enabled || screenSpaceShadowFixEnabled.exchange(true))
             return;
 
-        if (!gfxImports[0].slot && !GFXInstallImportHooks(true))
-        {
+        const bool dx12 = GFXInstallDX12ShadowCallsites();
+        const bool vulkan = gfxImports[0].slot || GFXInstallImportHooks(true);
+        if (!dx12 && !vulkan)
             screenSpaceShadowFixEnabled.store(false);
+        if (!dx12)
+            Logger::Log("[WARNING] ScreenSpaceShadowFix: DX12 pipeline calls could not be validated or hooked.");
+        if (!vulkan)
             Logger::Log("[WARNING] ScreenSpaceShadowFix: Vulkan procedure lookup hook could not be installed.");
-            return;
-        }
-        Logger::Log("[INFO] ScreenSpaceShadowFix: waiting for supported Vulkan directional shadow shaders.");
     }
 
     void ShutdownCrashDiagnostics()
     {
+        SetFramerateLimit(0);
         screenSpaceShadowFixEnabled.store(false);
+        GFXRemoveDX12ShadowCallsites();
         gfxDiagnosticsHooksEnabled.store(false);
         InterlockedExchange(&gfxWatchdogEnabled, 0);
         if (gfxWatchdogStop)
@@ -2283,6 +2651,9 @@ namespace
     bool poolExtensionEnabled = false;
     bool poolStreamingEnabled = false;
     bool poolAssetEnabled = false;
+    bool poolWeaponsEnabled = false;
+    constexpr std::uint32_t weaponPoolHashes[]{ 0x3A2BC128, 0x2F040858, 0xBAE33CCF };
+    constexpr std::uint32_t weaponPoolMinimums[]{ 600, 6000, 1680 };
     bool poolMemoryOptimizationEnabled = false;
     bool poolOverrideInstalled = false;
     bool poolDirectOverrideInstalled = false;
@@ -2545,6 +2916,15 @@ namespace
                 }
             }
         }
+        if (poolWeaponsEnabled)
+        {
+            for (unsigned i = 0; i < 3; ++i)
+            {
+                if (hash != weaponPoolHashes[i])
+                    continue;
+                return current < weaponPoolMinimums[i] ? weaponPoolMinimums[i] : current;
+            }
+        }
         if (desired)
         {
             constexpr std::uint32_t streamingHashes[8] = {
@@ -2756,6 +3136,339 @@ namespace
         return true;
     }
 
+    constexpr std::uintptr_t weaponModelInitCallRva = 0x00F0B497;
+    constexpr std::uintptr_t weaponModelInitRva = 0x0052EBE4;
+    constexpr std::uintptr_t gameConfigManagerRva = 0x059B3858;
+    constexpr std::uintptr_t gameConfigVtableRva = 0x033D3950;
+    constexpr LONG weaponModelOriginalDisplacement = -0x009DC8B8;
+    LONG weaponModelReplacementDisplacement = 0;
+
+    void InitializeWeaponModelPools(int phase)
+    {
+        const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+        if (phase == 1 || phase == 8)
+        {
+            const auto manager = *reinterpret_cast<const std::uintptr_t*>(base + gameConfigManagerRva);
+            if (CanReadPoolMemory(reinterpret_cast<const void*>(manager), 0x28))
+            {
+                const auto config = *reinterpret_cast<const std::uintptr_t*>(manager + 0x20);
+                if (CanReadPoolMemory(reinterpret_cast<const void*>(config), 0x37C) &&
+                    *reinterpret_cast<const std::uintptr_t*>(config) == base + gameConfigVtableRva)
+                {
+                    const auto configure = [config](std::uintptr_t offset, LONG minimum, LONG maximum)
+                    {
+                        auto* capacity = reinterpret_cast<LONG*>(config + offset);
+                        MEMORY_BASIC_INFORMATION region{};
+                        if (!VirtualQuery(capacity, &region, sizeof(region)) ||
+                            (region.Protect & (PAGE_GUARD | 0xFF)) != PAGE_READWRITE)
+                            return;
+
+                        const auto current = *capacity;
+                        if (current <= 0 || current > maximum)
+                            return;
+                        if (current < minimum)
+                            *capacity = minimum;
+
+                    };
+                    if (phase == 1)
+                        configure(0x370, 700, 0xFFFF);
+                    configure(0x378, 820, 0xFFF);
+                }
+            }
+        }
+
+        using Initialize = void(*)(int);
+        reinterpret_cast<Initialize>(base + weaponModelInitRva)(phase);
+    }
+
+    bool InstallWeaponModelPoolHook()
+    {
+        auto* base = reinterpret_cast<std::uint8_t*>(GetModuleHandleW(nullptr));
+        const IMAGE_NT_HEADERS64* nt = nullptr;
+        if (!HasValidImage(base, nt) || nt->FileHeader.TimeDateStamp != 0x65EEC92E ||
+            nt->OptionalHeader.SizeOfImage != 0x07397600)
+            return false;
+
+        constexpr std::uint8_t call[]{ 0xE8, 0x48, 0x37, 0x62, 0xFF, 0x90 };
+        constexpr std::uint8_t modelAllocation[]{
+            0x44, 0x8B, 0x86, 0x70, 0x03, 0x00, 0x00, 0x48, 0x8B, 0x48, 0x20, 0x48, 0x8B, 0x01, 0xFF, 0x50, 0x20
+        };
+        constexpr std::uint8_t extraModelAllocation[]{
+            0x44, 0x8B, 0x83, 0x78, 0x03, 0x00, 0x00, 0x48, 0x8B, 0x48, 0x20, 0x48, 0x8B, 0x01, 0xFF, 0x50, 0x20
+        };
+        auto* site = base + weaponModelInitCallRva;
+        auto* model = base + 0x0052EF9C;
+        auto* extraModel = base + 0x0052F41E;
+        if (!IsInExecutableSection(base, nt, site, sizeof(call)) ||
+            !IsInExecutableSection(base, nt, model, sizeof(modelAllocation)) ||
+            !IsInExecutableSection(base, nt, extraModel, sizeof(extraModelAllocation)) ||
+            std::memcmp(site, call, sizeof(call)) != 0 ||
+            std::memcmp(model, modelAllocation, sizeof(modelAllocation)) != 0 ||
+            std::memcmp(extraModel, extraModelAllocation, sizeof(extraModelAllocation)) != 0 ||
+            DecodeBranch(site) != base + weaponModelInitRva)
+            return false;
+
+        auto* relay = AllocatePoolRelay(site);
+        if (!relay)
+            return false;
+
+        WritePoolAbsoluteJump(relay, reinterpret_cast<const void*>(&InitializeWeaponModelPools));
+        DWORD previous = 0;
+        auto* displacement = reinterpret_cast<volatile LONG*>(site + 1);
+        if (!VirtualProtect(relay, 14, PAGE_EXECUTE_READ, &previous) ||
+            !FlushInstructionCache(GetCurrentProcess(), relay, 14) ||
+            !VirtualProtect(site, sizeof(call), PAGE_EXECUTE_READWRITE, &previous))
+        {
+            VirtualFree(relay, 0, MEM_RELEASE);
+            return false;
+        }
+
+        const auto replacement = static_cast<LONG>(reinterpret_cast<std::intptr_t>(relay) -
+            reinterpret_cast<std::intptr_t>(site + 5));
+        const bool installed = InterlockedCompareExchange(displacement, replacement,
+            weaponModelOriginalDisplacement) == weaponModelOriginalDisplacement;
+        if (installed)
+        {
+            weaponModelReplacementDisplacement = replacement;
+            FlushInstructionCache(GetCurrentProcess(), site, sizeof(call));
+        }
+        else
+            VirtualFree(relay, 0, MEM_RELEASE);
+        DWORD ignored = 0;
+        VirtualProtect(site, sizeof(call), previous, &ignored);
+        return installed;
+    }
+
+    constexpr std::uintptr_t weaponInfoLoadCallRva = 0x00E25949;
+    constexpr std::uintptr_t weaponInfoLoadRva = 0x00792B04;
+    constexpr std::uintptr_t weaponInfoArrayRva = 0x04586AA8;
+    LONG64 weaponInfoOriginalCallWord = 0;
+    LONG64 weaponInfoReplacementCallWord = 0;
+
+    struct WeaponInfoArray
+    {
+        void** blobs;
+        std::uint16_t count;
+        std::uint16_t capacity;
+    };
+
+    static_assert(offsetof(WeaponInfoArray, capacity) == 0xA);
+
+    void LoadWeaponInfo(const void* name)
+    {
+        const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+        auto& list = *reinterpret_cast<WeaponInfoArray*>(base + weaponInfoArrayRva);
+        constexpr std::uint16_t minimum = 128;
+        if (list.blobs && list.count <= list.capacity && list.capacity < minimum)
+        {
+            using Allocate = void*(*)(std::size_t, std::size_t);
+            using Free = void(*)(void*);
+            const auto allocate = reinterpret_cast<Allocate>(base + 0x001368C0);
+            const auto free = reinterpret_cast<Free>(base + 0x001367D0);
+            auto** expanded = static_cast<void**>(allocate(minimum * sizeof(void*), alignof(void*)));
+            if (expanded)
+            {
+                std::memcpy(expanded, list.blobs, list.count * sizeof(void*));
+                std::memset(expanded + list.count, 0, (minimum - list.count) * sizeof(void*));
+                auto* old = list.blobs;
+                list.blobs = expanded;
+                list.capacity = minimum;
+                free(old);
+            }
+        }
+        if (!list.blobs || list.count >= list.capacity)
+        {
+            char message[300]{};
+            const auto* filename = static_cast<const char*>(name);
+            const bool readable = CanReadPoolMemory(filename, 0x90);
+            std::snprintf(message, sizeof(message),
+                "[WARNING] ExtendWeaponLimits: weapon metadata unavailable or full (%u/%u). Skipping %.144s.",
+                static_cast<unsigned>(list.count), static_cast<unsigned>(list.capacity),
+                readable ? filename : "(unknown file)");
+            Logger::Log(message);
+            return;
+        }
+
+        using Load = void(*)(const void*);
+        reinterpret_cast<Load>(base + weaponInfoLoadRva)(name);
+    }
+
+    bool InstallWeaponInfoHook()
+    {
+        auto* base = reinterpret_cast<std::uint8_t*>(GetModuleHandleW(nullptr));
+        const IMAGE_NT_HEADERS64* nt = nullptr;
+        if (!HasValidImage(base, nt) || nt->FileHeader.TimeDateStamp != 0x65EEC92E ||
+            nt->OptionalHeader.SizeOfImage != 0x07397600)
+            return false;
+
+        constexpr std::uint8_t callWord[]{ 0xC9, 0xE8, 0xB6, 0xD1, 0x96, 0xFF, 0xE8, 0xD9 };
+        constexpr std::uint8_t append[]{
+            0x0F, 0xB7, 0x05, 0xE0, 0x3E, 0xDF, 0x03, 0x41, 0xB8, 0x01, 0x00, 0x00, 0x00,
+            0x48, 0x8B, 0x0D, 0xCB, 0x3E, 0xDF, 0x03, 0x8B, 0xD0
+        };
+        constexpr std::uint8_t reserveAllocation[]{
+            0x48, 0xC1, 0xE1, 0x03, 0xE8, 0x1A, 0x0E, 0xFE, 0xFF
+        };
+        constexpr std::uint8_t reserveFree[]{ 0x48, 0x8B, 0xCD, 0xE8, 0xFE, 0x0C, 0xFE, 0xFF };
+        auto* site = base + weaponInfoLoadCallRva;
+        if (!IsInExecutableSection(base, nt, site - 1, sizeof(callWord)) ||
+            !IsInExecutableSection(base, nt, base + 0x00792BC9, sizeof(append)) ||
+            !IsInExecutableSection(base, nt, base + 0x00155A9D, sizeof(reserveAllocation)) ||
+            !IsInExecutableSection(base, nt, base + 0x00155ACA, sizeof(reserveFree)) ||
+            std::memcmp(site - 1, callWord, sizeof(callWord)) != 0 ||
+            std::memcmp(base + 0x00792BC9, append, sizeof(append)) != 0 ||
+            std::memcmp(base + 0x00155A9D, reserveAllocation, sizeof(reserveAllocation)) != 0 ||
+            std::memcmp(base + 0x00155ACA, reserveFree, sizeof(reserveFree)) != 0 ||
+            DecodeBranch(site) != base + weaponInfoLoadRva)
+            return false;
+
+        auto* relay = AllocatePoolRelay(site);
+        if (!relay)
+            return false;
+
+        WritePoolAbsoluteJump(relay, reinterpret_cast<const void*>(&LoadWeaponInfo));
+        DWORD previous = 0;
+        if (!VirtualProtect(relay, 14, PAGE_EXECUTE_READ, &previous) ||
+            !FlushInstructionCache(GetCurrentProcess(), relay, 14) ||
+            !VirtualProtect(site - 1, sizeof(callWord), PAGE_EXECUTE_READWRITE, &previous))
+        {
+            VirtualFree(relay, 0, MEM_RELEASE);
+            return false;
+        }
+
+        const auto displacement = static_cast<LONG>(reinterpret_cast<std::intptr_t>(relay) -
+            reinterpret_cast<std::intptr_t>(site + 5));
+        LONG64 original = 0;
+        std::memcpy(&original, callWord, sizeof(original));
+        LONG64 replacement = original;
+        std::memcpy(reinterpret_cast<std::uint8_t*>(&replacement) + 2, &displacement, sizeof(displacement));
+        const bool installed = InterlockedCompareExchange64(reinterpret_cast<volatile LONG64*>(site - 1),
+            replacement, original) == original;
+        if (installed)
+        {
+            weaponInfoOriginalCallWord = original;
+            weaponInfoReplacementCallWord = replacement;
+            FlushInstructionCache(GetCurrentProcess(), site - 1, sizeof(callWord));
+        }
+        else
+            VirtualFree(relay, 0, MEM_RELEASE);
+        DWORD ignored = 0;
+        VirtualProtect(site - 1, sizeof(callWord), previous, &ignored);
+        return installed;
+    }
+
+    constexpr std::uintptr_t weaponArchetypeLoadWordRva = 0x0053CCA0;
+    constexpr std::uintptr_t weaponArchetypeCreateRva = 0x00518620;
+    constexpr std::uintptr_t weaponArchetypeLookupRva = 0x0052E170;
+    std::uint8_t* weaponArchetypeRelay = nullptr;
+    LONG64 weaponArchetypeOriginalWord = 0;
+    LONG64 weaponArchetypeReplacementWord = 0;
+
+    void* CreateWeaponArchetype(const char* modelName, unsigned char flags, unsigned group)
+    {
+        const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+        auto* manager = *reinterpret_cast<unsigned char**>(base + 0x03E9E8C8);
+        const auto* store = manager ? *reinterpret_cast<void* const*>(manager + 0x20) : nullptr;
+        using Lookup = const WeaponInfoArray*(*)(const void*, unsigned);
+        const auto lookup = reinterpret_cast<Lookup>(base + weaponArchetypeLookupRva);
+        const auto* entries = store ? lookup(store, group) : nullptr;
+        if (!entries || !entries->blobs || entries->count >= entries->capacity)
+        {
+            char message[256]{};
+            std::snprintf(message, sizeof(message),
+                "[WARNING] ExtendWeaponLimits: weapon archetype group 0x%X unavailable or full (%u/%u). Skipping %.96s.",
+                group, entries ? static_cast<unsigned>(entries->count) : 0u,
+                entries ? static_cast<unsigned>(entries->capacity) : 0u,
+                modelName ? modelName : "(unknown model)");
+            Logger::Log(message);
+            return nullptr;
+        }
+
+        using Create = void*(*)(const char*, unsigned char, unsigned);
+        return reinterpret_cast<Create>(base + weaponArchetypeCreateRva)(modelName, flags, group);
+    }
+
+    bool InstallWeaponArchetypeGuard()
+    {
+        auto* base = reinterpret_cast<std::uint8_t*>(GetModuleHandleW(nullptr));
+        const IMAGE_NT_HEADERS64* nt = nullptr;
+        if (!HasValidImage(base, nt) || nt->FileHeader.TimeDateStamp != 0x65EEC92E ||
+            nt->OptionalHeader.SizeOfImage != 0x07397600)
+            return false;
+
+        constexpr std::uint8_t call[]{
+            0x8A, 0xD7, 0xE8, 0x79, 0xB9, 0xFD, 0xFF, 0x48, 0x8B, 0xF8
+        };
+        constexpr std::uint8_t nextEntry[]{
+            0x0F, 0xB7, 0x45, 0xF8, 0x44, 0x03, 0xF6, 0x40, 0x8A, 0x7D, 0x48, 0x44, 0x3B, 0xF0
+        };
+        constexpr std::uint8_t create[]{
+            0x48, 0x8D, 0x0D, 0x72, 0x79, 0x48, 0x03, 0x41, 0x8B, 0xF0, 0xE8, 0xE6, 0x94, 0x00, 0x00
+        };
+        constexpr std::uint8_t lookup[]{
+            0x83, 0x79, 0x10, 0x00, 0x44, 0x8B, 0xCA, 0x74, 0x2D, 0x33, 0xD2, 0x41, 0x8B, 0xC1
+        };
+        auto* word = base + weaponArchetypeLoadWordRva;
+        auto* site = word + 2;
+        const auto* next = base + 0x0053CCCD;
+        if (!IsInExecutableSection(base, nt, word, sizeof(call)) ||
+            !IsInExecutableSection(base, nt, next, sizeof(nextEntry)) ||
+            !IsInExecutableSection(base, nt, base + 0x0051863F, sizeof(create)) ||
+            !IsInExecutableSection(base, nt, base + weaponArchetypeLookupRva, sizeof(lookup)) ||
+            std::memcmp(word, call, sizeof(call)) != 0 || std::memcmp(next, nextEntry, sizeof(nextEntry)) != 0 ||
+            std::memcmp(base + 0x0051863F, create, sizeof(create)) != 0 ||
+            std::memcmp(base + weaponArchetypeLookupRva, lookup, sizeof(lookup)) != 0 ||
+            DecodeBranch(site) != base + weaponArchetypeCreateRva)
+            return false;
+
+        auto* relay = AllocatePoolRelay(site);
+        if (!relay)
+            return false;
+
+        std::uint8_t dispatch[]{
+            0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,
+            0xFF, 0xD0, 0x48, 0x85, 0xC0, 0x74, 0x0E
+        };
+        const auto callback = reinterpret_cast<std::uintptr_t>(&CreateWeaponArchetype);
+        std::memcpy(dispatch + 2, &callback, sizeof(callback));
+        std::memcpy(relay, dispatch, sizeof(dispatch));
+        WritePoolAbsoluteJump(relay + sizeof(dispatch), site + 5);
+        WritePoolAbsoluteJump(relay + sizeof(dispatch) + 14, next);
+
+        DWORD previous = 0;
+        constexpr std::size_t relaySize = sizeof(dispatch) + 28;
+        if (!VirtualProtect(relay, relaySize, PAGE_EXECUTE_READ, &previous) ||
+            !FlushInstructionCache(GetCurrentProcess(), relay, relaySize) ||
+            !VirtualProtect(word, sizeof(LONG64), PAGE_EXECUTE_READWRITE, &previous))
+        {
+            VirtualFree(relay, 0, MEM_RELEASE);
+            return false;
+        }
+
+        const auto delta = static_cast<LONG>(reinterpret_cast<std::intptr_t>(relay) -
+            reinterpret_cast<std::intptr_t>(site + 5));
+        LONG64 original = 0;
+        std::memcpy(&original, call, sizeof(original));
+        LONG64 replacement = original;
+        auto* bytes = reinterpret_cast<std::uint8_t*>(&replacement);
+        bytes[2] = 0xE9;
+        std::memcpy(bytes + 3, &delta, sizeof(delta));
+        const bool installed = InterlockedCompareExchange64(reinterpret_cast<volatile LONG64*>(word),
+            replacement, original) == original;
+        if (installed)
+        {
+            weaponArchetypeRelay = relay;
+            weaponArchetypeOriginalWord = original;
+            weaponArchetypeReplacementWord = replacement;
+            FlushInstructionCache(GetCurrentProcess(), word, sizeof(LONG64));
+        }
+        else
+            VirtualFree(relay, 0, MEM_RELEASE);
+        DWORD ignored = 0;
+        VirtualProtect(word, sizeof(LONG64), previous, &ignored);
+        return installed;
+    }
+
     bool TryInstallPoolSizeOverride()
     {
         if (!poolExtensionEnabled || poolOverrideInstalled)
@@ -2826,7 +3539,7 @@ namespace
     using PackfileInitializer = void(__fastcall*)(int);
     constexpr int requestedPackfileEntries = 10000;
     constexpr std::uint32_t pedMebibyte = 1024U * 1024U;
-    constexpr std::uint32_t pedRequestedBytes = 2560U * pedMebibyte;
+    constexpr std::uint32_t pedRequestedBytes = 1024U * pedMebibyte;
     std::uint8_t* pedMemoryState = nullptr;
     std::uint8_t* pedMemoryBudget = nullptr;
     std::atomic<bool> pedMemoryStarted{false};
@@ -2974,6 +3687,129 @@ namespace
         }
         return nullptr;
     }
+
+    struct GFXShadowCallPatch
+    {
+        volatile LONG64* site = nullptr;
+        LONG64 original = 0;
+        LONG64 replacement = 0;
+    };
+
+    GFXShadowCallPatch gfxShadowCalls[2]{};
+
+    void GFXRemoveDX12ShadowCallsites()
+    {
+        for (auto& patch : gfxShadowCalls)
+        {
+            if (!patch.site)
+                continue;
+            auto* site = const_cast<LONG64*>(patch.site);
+            DWORD previous = 0;
+            if (!VirtualProtect(site, sizeof(*site), PAGE_EXECUTE_READWRITE, &previous))
+                continue;
+            InterlockedCompareExchange64(patch.site, patch.original, patch.replacement);
+            FlushInstructionCache(GetCurrentProcess(), site, sizeof(*site));
+            DWORD ignored = 0;
+            VirtualProtect(site, sizeof(*site), previous, &ignored);
+            patch = {};
+        }
+    }
+
+    bool GFXInstallDX12ShadowCallsites()
+    {
+        auto* base = reinterpret_cast<std::uint8_t*>(GetModuleHandleW(nullptr));
+        const IMAGE_NT_HEADERS64* nt = nullptr;
+        if (!HasValidImage(base, nt) || nt->FileHeader.TimeDateStamp != 0x65EEC92E ||
+            nt->OptionalHeader.SizeOfImage != 0x07397600)
+            return false;
+
+        constexpr std::uint8_t loadSite[]{
+            0x48, 0x8D, 0x94, 0x24, 0x88, 0x00, 0x00, 0x00, 0xFF, 0x50, 0x68
+        };
+        constexpr std::uint8_t createSite[]{
+            0x4C, 0x8D, 0x05, 0x41, 0x08, 0xF9, 0x00, 0x48, 0x8D, 0x54, 0x24, 0x40,
+            0xFF, 0x90, 0x78, 0x01, 0x00, 0x00
+        };
+        auto* load = base + 0x0269B898;
+        auto* create = base + 0x0269B8E8;
+        if (!IsInExecutableSection(base, nt, load, sizeof(loadSite)) ||
+            !IsInExecutableSection(base, nt, create, sizeof(createSite)) ||
+            std::memcmp(load, loadSite, sizeof(loadSite)) != 0 ||
+            std::memcmp(create, createSite, sizeof(createSite)) != 0 ||
+            std::memcmp(base + shadowD3D12PipelineIidRva, &__uuidof(ID3D12PipelineState), sizeof(GUID)) != 0)
+            return false;
+
+        std::uint8_t loadRelay[]{
+            0x48, 0x8D, 0x94, 0x24, 0x88, 0x00, 0x00, 0x00,
+            0xFF, 0x15, 0x06, 0, 0, 0,
+            0xFF, 0x25, 0x08, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        };
+        std::uint8_t createRelay[]{
+            0x49, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,
+            0x48, 0x8D, 0x54, 0x24, 0x40,
+            0xFF, 0x15, 0x06, 0, 0, 0,
+            0xFF, 0x25, 0x08, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        };
+        const auto loadHandler = reinterpret_cast<std::uintptr_t>(&GFXLoadShadowPipeline);
+        const auto createHandler = reinterpret_cast<std::uintptr_t>(&GFXCreateShadowPipelineState);
+        const auto pipelineIid = reinterpret_cast<std::uintptr_t>(base + shadowD3D12PipelineIidRva);
+        const auto loadReturn = reinterpret_cast<std::uintptr_t>(load + sizeof(loadSite));
+        const auto createReturn = reinterpret_cast<std::uintptr_t>(create + sizeof(createSite));
+        std::memcpy(loadRelay + 20, &loadHandler, sizeof(loadHandler));
+        std::memcpy(loadRelay + 28, &loadReturn, sizeof(loadReturn));
+        std::memcpy(createRelay + 2, &pipelineIid, sizeof(pipelineIid));
+        std::memcpy(createRelay + 27, &createHandler, sizeof(createHandler));
+        std::memcpy(createRelay + 35, &createReturn, sizeof(createReturn));
+
+        const auto install = [](std::uint8_t* site, const std::uint8_t* expected,
+            const auto& code, GFXShadowCallPatch& patch)
+        {
+            auto* relay = AllocatePackfileCallRelay(site);
+            if (!relay)
+                return false;
+            const auto delta = reinterpret_cast<std::intptr_t>(relay) - reinterpret_cast<std::intptr_t>(site + 5);
+            DWORD previous = 0;
+            std::memcpy(relay, code, sizeof(code));
+            if (delta < (std::numeric_limits<std::int32_t>::min)() ||
+                delta > (std::numeric_limits<std::int32_t>::max)() ||
+                !VirtualProtect(relay, sizeof(code), PAGE_EXECUTE_READ, &previous) ||
+                !FlushInstructionCache(GetCurrentProcess(), relay, sizeof(code)) ||
+                !VirtualProtect(site, sizeof(LONG64), PAGE_EXECUTE_READWRITE, &previous))
+            {
+                VirtualFree(relay, 0, MEM_RELEASE);
+                return false;
+            }
+
+            LONG64 original = 0;
+            std::memcpy(&original, expected, sizeof(original));
+            std::uint8_t jump[]{ 0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90 };
+            const auto displacement = static_cast<std::int32_t>(delta);
+            std::memcpy(jump + 1, &displacement, sizeof(displacement));
+            LONG64 replacement = 0;
+            std::memcpy(&replacement, jump, sizeof(replacement));
+            auto* word = reinterpret_cast<volatile LONG64*>(site);
+            const bool installed = InterlockedCompareExchange64(word, replacement, original) == original;
+            if (installed)
+                patch = { word, original, replacement };
+            else
+                VirtualFree(relay, 0, MEM_RELEASE);
+            const bool flushed = installed && FlushInstructionCache(GetCurrentProcess(), site, sizeof(jump));
+            DWORD ignored = 0;
+            VirtualProtect(site, sizeof(LONG64), previous, &ignored);
+            return flushed;
+        };
+        if (!install(load, loadSite, loadRelay, gfxShadowCalls[0]) ||
+            !install(create, createSite, createRelay, gfxShadowCalls[1]))
+        {
+            GFXRemoveDX12ShadowCallsites();
+            return false;
+        }
+        Logger::Log("[INFO] ScreenSpaceShadowFix: DX12 game pipeline creation and library calls hooked.");
+        return true;
+    }
+
 
     using TextureReadInitializer = std::uintptr_t(__fastcall*)(void*, std::uintptr_t,
         std::uintptr_t, std::uintptr_t, std::uint32_t, std::uint32_t);
@@ -3919,12 +4755,19 @@ namespace Main::CrashFixes
             static_cast<unsigned>(table.capacity), requested);
         Logger::Log(message);
     }
-    void ExtendStreamingPools(bool enabled, bool extendAssets, bool optimizeStreamingMemory)
+    void ExtendStreamingPools(bool enabled, bool extendAssets, bool optimizeStreamingMemory, bool extendWeapons)
     {
         poolStreamingEnabled = enabled;
         poolAssetEnabled = extendAssets;
         poolMemoryOptimizationEnabled = optimizeStreamingMemory;
-        poolExtensionEnabled = enabled || extendAssets || optimizeStreamingMemory;
+        poolWeaponsEnabled = extendWeapons;
+        poolExtensionEnabled = enabled || extendAssets || optimizeStreamingMemory || extendWeapons;
+        if (extendWeapons && !InstallWeaponModelPoolHook())
+            Logger::Log("[WARNING] ExtendWeaponLimits: weapon model allocation sites could not be hooked.");
+        if (extendWeapons && !InstallWeaponInfoHook())
+            Logger::Log("[WARNING] ExtendWeaponLimits: weapon metadata loader could not be hooked.");
+        if (extendWeapons && !InstallWeaponArchetypeGuard())
+            Logger::Log("[WARNING] ExtendWeaponLimits: weapon archetype load guard could not be installed.");
         if (!poolExtensionEnabled)
             return;
 
@@ -4058,13 +4901,52 @@ namespace Main::CrashFixes
         }
         char message[200] = {};
         std::snprintf(message, sizeof(message),
-            "Pool extensions: at ScriptMain, %u requested pool hashes observed, %u raised above game-provided sizes; installed hook alone does not confirm consumption of every pool.",
+            "Pool extensions: at ScriptMain, %u requested pool hashes observed, %u configured sizes raised.",
             observedCount, raisedCount);
         Logger::Debug(message);
     }
 
     void ShutdownStreamingPoolOverride()
     {
+        if (weaponArchetypeRelay)
+        {
+            auto* site = reinterpret_cast<std::uint8_t*>(GetModuleHandleW(nullptr)) + weaponArchetypeLoadWordRva;
+            DWORD previous = 0;
+            if (VirtualProtect(site, sizeof(LONG64), PAGE_EXECUTE_READWRITE, &previous))
+            {
+                InterlockedCompareExchange64(reinterpret_cast<volatile LONG64*>(site),
+                    weaponArchetypeOriginalWord, weaponArchetypeReplacementWord);
+                FlushInstructionCache(GetCurrentProcess(), site, sizeof(LONG64));
+                DWORD ignored = 0;
+                VirtualProtect(site, sizeof(LONG64), previous, &ignored);
+            }
+        }
+        if (weaponInfoReplacementCallWord)
+        {
+            auto* site = reinterpret_cast<std::uint8_t*>(GetModuleHandleW(nullptr)) + weaponInfoLoadCallRva - 1;
+            DWORD previous = 0;
+            if (VirtualProtect(site, sizeof(LONG64), PAGE_EXECUTE_READWRITE, &previous))
+            {
+                InterlockedCompareExchange64(reinterpret_cast<volatile LONG64*>(site),
+                    weaponInfoOriginalCallWord, weaponInfoReplacementCallWord);
+                FlushInstructionCache(GetCurrentProcess(), site, sizeof(LONG64));
+                DWORD ignored = 0;
+                VirtualProtect(site, sizeof(LONG64), previous, &ignored);
+            }
+        }
+        if (weaponModelReplacementDisplacement)
+        {
+            auto* site = reinterpret_cast<std::uint8_t*>(GetModuleHandleW(nullptr)) + weaponModelInitCallRva;
+            DWORD previous = 0;
+            if (VirtualProtect(site, 5, PAGE_EXECUTE_READWRITE, &previous))
+            {
+                InterlockedCompareExchange(reinterpret_cast<volatile LONG*>(site + 1),
+                    weaponModelOriginalDisplacement, weaponModelReplacementDisplacement);
+                FlushInstructionCache(GetCurrentProcess(), site, 5);
+                DWORD ignored = 0;
+                VirtualProtect(site, 5, previous, &ignored);
+            }
+        }
         if (!poolOverrideInstalled)
             return;
 

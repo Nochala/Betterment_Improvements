@@ -5,12 +5,12 @@
 #include "Main/Headers/Horse.h"
 #include "Main/Headers/Player.h"
 #include "Main/Headers/Camera.h"
+#include "Main/Headers/CrashFixes.h"
 #include "Main/Headers/Gunz.h"
 #include "Main/Headers/ConfigMenu.h"
 #include "Main/Headers/NotifStats.h"
 #include "Main/Headers/Helpers/ModReload.h"
 #include <windows.h>
-#include <chrono>
 #include <string>
 #include <cmath>
 #include <cwchar>
@@ -21,69 +21,6 @@ namespace
     GameplayFixes::Settings settings;
     ULONGLONG nextOtherUpdateAt = 0;
     INIT_ONCE earlyInitialization = INIT_ONCE_STATIC_INIT;
-
-    void PaceGameplayFrame(int fps)
-    {
-        using Clock = std::chrono::steady_clock;
-        static Clock::time_point lastFrame{};
-        static int lastLimit = 0;
-        static HANDLE timer = nullptr;
-        static int checkedLimit = 0;
-        static ULONGLONG nextDisplayCheck = 0;
-        static bool displayCapsFramerate = false;
-        if (fps > 0)
-        {
-            const auto now = GetTickCount64();
-            if (fps != checkedLimit || now >= nextDisplayCheck)
-            {
-                const bool synced = Main::Camera::IsRefreshRateCappedByVsync(fps);
-                if (fps != checkedLimit || synced != displayCapsFramerate)
-                    Logger::Debug(synced ? "Framerate Cap: pacing supplied by the active display's VSync." :
-                        "Framerate Cap: using Betterment's gameplay timer.");
-                displayCapsFramerate = synced;
-                checkedLimit = fps;
-                nextDisplayCheck = now + 3000;
-            }
-            if (displayCapsFramerate)
-                fps = 0;
-        }
-        else
-        {
-            checkedLimit = 0;
-        }
-        if (fps <= 0)
-        {
-            lastLimit = 0;
-            if (timer)
-            {
-                CloseHandle(timer);
-                timer = nullptr;
-            }
-            return;
-        }
-
-        auto now = Clock::now();
-        if (fps == lastLimit)
-        {
-            using TimerTicks = std::chrono::duration<long long, std::ratio<1, 10000000>>;
-            const auto interval = std::chrono::duration<double>(1.0 / fps);
-            const auto remaining = std::chrono::ceil<TimerTicks>(interval - (now - lastFrame));
-            if (remaining.count() > 0)
-            {
-                if (!timer)
-                    timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                        TIMER_MODIFY_STATE | SYNCHRONIZE);
-                LARGE_INTEGER due{};
-                due.QuadPart = -remaining.count();
-                if (!timer || !SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE) ||
-                    WaitForSingleObject(timer, INFINITE) != WAIT_OBJECT_0)
-                    Sleep(static_cast<DWORD>(std::chrono::ceil<std::chrono::milliseconds>(remaining).count()));
-                now = Clock::now();
-            }
-        }
-        lastFrame = now;
-        lastLimit = fps;
-    }
 
     int ParseFramerateLimit(const std::wstring& value, int fallback)
     {
@@ -268,8 +205,8 @@ namespace
             return fallback;
         if (parsed < -3.0f)
             return -3.0f;
-        if (parsed > 3.0f)
-            return 3.0f;
+        if (parsed > 5.0f)
+            return 5.0f;
         return parsed;
     }
 
@@ -379,6 +316,9 @@ namespace
         GetPrivateProfileStringW(L"Engine", L"ExtendPedMemoryLimits", L"", existing, 8, path.c_str());
         if (existing[0] == L'\0')
             success = WriteIniValue(path, L"Engine", L"ExtendPedMemoryLimits", L"true") && success;
+        GetPrivateProfileStringW(L"Engine", L"ExtendWeaponLimits", L"", existing, 8, path.c_str());
+        if (existing[0] == L'\0')
+            success = WriteIniValue(path, L"Engine", L"ExtendWeaponLimits", L"true") && success;
 
         existing[0] = L'\0';
         GetPrivateProfileStringW(L"Engine", L"ExtendStreamingPools", L"", existing, 8, path.c_str());
@@ -415,6 +355,16 @@ namespace
         GetPrivateProfileStringW(L"Engine", L"ImproveTextureStreaming", L"", existing, 8, path.c_str());
         if (existing[0] == L'\0')
             success = WriteIniValue(path, L"Engine", L"ImproveTextureStreaming", L"true") && success;
+
+        existing[0] = L'\0';
+        GetPrivateProfileStringW(L"Engine", L"ImproveShaderCaching", L"", existing, 8, path.c_str());
+        if (existing[0] == L'\0')
+            success = WriteIniValue(path, L"Engine", L"ImproveShaderCaching", L"true") && success;
+
+        existing[0] = L'\0';
+        GetPrivateProfileStringW(L"Engine", L"ImprovePopulationStreaming", L"", existing, 8, path.c_str());
+        if (existing[0] == L'\0')
+            success = WriteIniValue(path, L"Engine", L"ImprovePopulationStreaming", L"false") && success;
 
         const wchar_t* obsoleteWaterSettings[][2] =
         {
@@ -664,6 +614,19 @@ namespace
         if (existing[0] == L'\0')
             success = WriteIniValue(path, L"Visual", L"DisableCompositeDithering", L"false") && success;
 
+        if (ReadIniString(path, L"Visual", L"DisableScreenSpaceShadows", L"").empty())
+            success = WriteIniValue(path, L"Visual", L"DisableScreenSpaceShadows", L"false") && success;
+        if (ReadIniString(path, L"Visual", L"DisableScreenSpaceReflections", L"").empty())
+            success = WriteIniValue(path, L"Visual", L"DisableScreenSpaceReflections", L"false") && success;
+
+        if (ReadIniString(path, L"Visual", L"ReduceColorCorrection", L"").empty())
+            success = WriteIniValue(path, L"Visual", L"ReduceColorCorrection", L"60") && success;
+
+        existing[0] = L'\0';
+        GetPrivateProfileStringW(L"Visual", L"DisableFilmGrain", L"", existing, 8, path.c_str());
+        if (existing[0] == L'\0')
+            success = WriteIniValue(path, L"Visual", L"DisableFilmGrain", L"false") && success;
+
         existing[0] = L'\0';
         GetPrivateProfileStringW(L"Visual", L"EnableDLSSAutoExposure", L"", existing, 8, path.c_str());
         if (existing[0] == L'\0')
@@ -682,7 +645,6 @@ namespace
         const wchar_t* obsoleteSettings[][2] =
         {
             { L"Visual", L"RemoveCameraFade" },
-            { L"Visual", L"DisableFilmGrain" },
             { L"Engine", L"ExperimentalWaterReflectionFix" },
             { L"Visual", L"ReduceWeaponRecoil" },
             { L"Visual", L"RecoilShakeAmplitudeScale" },
@@ -933,12 +895,15 @@ namespace
         { L"Engine", L"ExtendHeapLimits", &GameplayFixes::Settings::extendHeapLimits, true },
         { L"Engine", L"ExtendPackfileLimits", &GameplayFixes::Settings::extendPackfileLimits, true },
         { L"Engine", L"ExtendPedMemoryLimits", &GameplayFixes::Settings::extendPedMemoryLimits, true },
+        { L"Engine", L"ExtendWeaponLimits", &GameplayFixes::Settings::extendWeaponLimits, true },
         { L"Engine", L"ExtendStreamingPools", &GameplayFixes::Settings::extendStreamingPools, true },
         { L"Engine", L"OptimizeStreamingMemory", &GameplayFixes::Settings::optimizeStreamingMemory, true },
         { L"Engine", L"ExtendAssetPools", &GameplayFixes::Settings::extendAssetPools, true },
         { L"Engine", L"ScreenSpaceShadowFix", &GameplayFixes::Settings::screenSpaceShadowFix, false },
         { L"Engine", L"TextureStreamingStutterFix", &GameplayFixes::Settings::textureStreamingStutterFix, false },
         { L"Engine", L"ImproveTextureStreaming", &GameplayFixes::Settings::improveTextureStreaming, true },
+        { L"Engine", L"ImproveShaderCaching", &GameplayFixes::Settings::improveShaderCaching, true },
+        { L"Engine", L"ImprovePopulationStreaming", &GameplayFixes::Settings::improvePopulationStreaming, false },
         { L"Gameplay", L"DisableAutoHorseEquip", &GameplayFixes::Settings::noAutoHorseEquip, true },
         { L"Gameplay", L"DisableAutoHorseHolster", &GameplayFixes::Settings::noAutoHorseHolster, true },
         { L"Gameplay", L"DisableHorseAutoJump", &GameplayFixes::Settings::disableHorseAutoJump, false },
@@ -974,6 +939,9 @@ namespace
         { L"Visual", L"DisableVignette", &GameplayFixes::Settings::disableVignette, false },
         { L"Visual", L"DisableBloom", &GameplayFixes::Settings::disableBloom, false },
         { L"Visual", L"DisableChromaticAberration", &GameplayFixes::Settings::disableChromaticAberration, false },
+        { L"Visual", L"DisableFilmGrain", &GameplayFixes::Settings::disableFilmGrain, false },
+        { L"Visual", L"DisableScreenSpaceShadows", &GameplayFixes::Settings::disableScreenSpaceShadows, false },
+        { L"Visual", L"DisableScreenSpaceReflections", &GameplayFixes::Settings::disableScreenSpaceReflections, false },
         { L"Visual", L"DisableCompositeDithering", &GameplayFixes::Settings::disableCompositeDithering, false },
         { L"Visual", L"EnableDLSSAutoExposure", &GameplayFixes::Settings::enableDLSSAutoExposure, false },
         { L"Visual", L"DisableInteriorLighting", &GameplayFixes::Settings::disableInteriorLighting, false },
@@ -1026,6 +994,12 @@ namespace
             return true;
         }
 
+        if (MatchesSetting(section, L"Visual") && MatchesSetting(key, L"ReduceColorCorrection"))
+        {
+            target.reduceColorCorrection = GameplayFixes::ParseColorCorrectionReduction(value);
+            return true;
+        }
+
         if (MatchesSetting(section, L"Visual") && MatchesSetting(key, L"CameraFOVOffset"))
         {
             target.cameraFovOffset = ParseCameraFovOffset(value.c_str(), target.cameraFovOffset);
@@ -1049,12 +1023,26 @@ namespace
             GameplayFixes::defaultFramerateLimit);
         settings.menuKey = ReadMenuKey(iniPath);
         settings.menuModifier = ParseMenuModifier(ReadIniString(iniPath, L"General", L"MenuModifier", L"none"));
+        settings.reduceColorCorrection = GameplayFixes::ParseColorCorrectionReduction(
+            ReadIniString(iniPath, L"Visual", L"ReduceColorCorrection", L"60"));
         settings.cameraFovOffset = ReadCameraFovOffset(iniPath);
     }
 }
 
 namespace GameplayFixes
 {
+    int ParseColorCorrectionReduction(const std::wstring& value)
+    {
+        const wchar_t* start = value.c_str();
+        wchar_t* end = nullptr;
+        const long reduction = std::wcstol(start, &end, 10);
+        if (end == start)
+            return 0;
+        while (std::iswspace(*end))
+            ++end;
+        return *end == L'\0' && reduction >= 0 && reduction <= 100 ? static_cast<int>(reduction) : 0;
+    }
+
     BOOL CALLBACK DoEarlyInitialization(PINIT_ONCE, PVOID, PVOID*)
     {
         const std::wstring iniPath = GetIniPath();
@@ -1089,12 +1077,15 @@ namespace GameplayFixes
             ", ExtendHeapLimits=" + (settings.extendHeapLimits ? "true" : "false") +
             ", ExtendPackfileLimits=" + (settings.extendPackfileLimits ? "true" : "false") +
             ", ExtendPedMemoryLimits=" + (settings.extendPedMemoryLimits ? "true" : "false") +
+            ", ExtendWeaponLimits=" + (settings.extendWeaponLimits ? "true" : "false") +
             ", ExtendStreamingPools=" + (settings.extendStreamingPools ? "true" : "false") +
             ", OptimizeStreamingMemory=" + (settings.optimizeStreamingMemory ? "true" : "false") +
             ", ExtendAssetPools=" + (settings.extendAssetPools ? "true" : "false") +
             ", ScreenSpaceShadowFix=" + (settings.screenSpaceShadowFix ? "true" : "false") +
             ", TextureStreamingStutterFix=" + (settings.textureStreamingStutterFix ? "true" : "false") +
             ", ImproveTextureStreaming=" + (settings.improveTextureStreaming ? "true" : "false") +
+            ", ImproveShaderCaching=" + (settings.improveShaderCaching ? "true" : "false") +
+            ", ImprovePopulationStreaming=" + (settings.improvePopulationStreaming ? "true" : "false") +
             ", DisableAutoHorseEquip=" + (settings.noAutoHorseEquip ? "true" : "false") +
             ", DisableAutoHorseHolster=" + (settings.noAutoHorseHolster ? "true" : "false") +
             ", DisableHorseAutoJump=" + (settings.disableHorseAutoJump ? "true" : "false") +
@@ -1129,6 +1120,10 @@ namespace GameplayFixes
             ", DisableVignette=" + (settings.disableVignette ? "true" : "false") +
             ", DisableBloom=" + (settings.disableBloom ? "true" : "false") +
             ", DisableChromaticAberration=" + (settings.disableChromaticAberration ? "true" : "false") +
+            ", ReduceColorCorrection=" + std::to_string(settings.reduceColorCorrection) +
+            ", DisableFilmGrain=" + (settings.disableFilmGrain ? "true" : "false") +
+            ", DisableScreenSpaceShadows=" + (settings.disableScreenSpaceShadows ? "true" : "false") +
+            ", DisableScreenSpaceReflections=" + (settings.disableScreenSpaceReflections ? "true" : "false") +
             ", DisableCompositeDithering=" + (settings.disableCompositeDithering ? "true" : "false") +
             ", EnableDLSSAutoExposure=" + (settings.enableDLSSAutoExposure ? "true" : "false") +
             ", DisableInteriorLighting=" + (settings.disableInteriorLighting ? "true" : "false") +
@@ -1267,8 +1262,8 @@ namespace GameplayFixes
 
     void Update()
     {
-        PaceGameplayFrame(settings.enabled && settings.framerateCap ? settings.framerateLimit : 0);
         Main::ConfigMenu::Update();
+        Main::CrashFixes::SetFramerateLimit(settings.enabled && settings.framerateCap ? settings.framerateLimit : 0);
         if (settings.enabled)
         {
             bool updateOther = true;
@@ -1287,7 +1282,7 @@ namespace GameplayFixes
     unsigned int GetUpdateDelay()
     {
         if (Main::ConfigMenu::IsFpsCounterEnabled() ||
-            (settings.enabled && (settings.framerateCap || Main::Horse::NeedsPerFrameUpdate())))
+            (settings.enabled && Main::Horse::NeedsPerFrameUpdate()))
             return 0U;
         return GetNonHorseUpdateDelay();
     }

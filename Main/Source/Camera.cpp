@@ -981,35 +981,6 @@ namespace
 
 namespace Main::Camera
 {
-    bool IsRefreshRateCappedByVsync(int fps)
-    {
-        const HWND gameWindow = GetForegroundWindow();
-        DWORD pid = 0;
-        GetWindowThreadProcessId(gameWindow, &pid);
-        if (pid != GetCurrentProcessId())
-            return false;
-
-        MONITORINFOEXW monitor{};
-        monitor.cbSize = sizeof(monitor);
-        if (!GetMonitorInfoW(MonitorFromWindow(gameWindow, MONITOR_DEFAULTTONULL), &monitor))
-            return false;
-
-        DEVMODEW display{};
-        display.dmSize = sizeof(display);
-        if (!EnumDisplaySettingsW(monitor.szDevice, ENUM_CURRENT_SETTINGS, &display) ||
-            display.dmDisplayFrequency <= 1 || display.dmDisplayFrequency > static_cast<DWORD>(fps))
-            return false;
-
-        wchar_t documents[MAX_PATH]{};
-        if (FAILED(SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, SHGFP_TYPE_CURRENT, documents)))
-            return false;
-
-        const std::wstring path = std::wstring(documents) + L"\\Rockstar Games\\Red Dead Redemption 2\\Settings\\system.xml";
-        std::string content;
-        char vsync = 0;
-        return ReadConfigFile(path, content) && ReadVideoSetting(content, "<vSync ", vsync) && vsync == '1';
-    }
-
     void PrepareScriptHookV2Config()
     {
         const std::wstring path = ScriptHookV2ConfigPath();

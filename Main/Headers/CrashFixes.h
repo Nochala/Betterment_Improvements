@@ -9,6 +9,8 @@ namespace Main::CrashFixes
     void ObservePedMemoryLimits();
     void ShutdownPackfileLimits();
     void InitializeCrashDiagnostics(bool enabled);
+    void InitializeFramerateCap(int fps);
+    void SetFramerateLimit(int fps);
     void InitializeScreenSpaceShadowFix(bool enabled);
     void RecordCrashDiagnosticsHeartbeat();
     void ReportCrashDiagnosticsStatus();
@@ -20,7 +22,7 @@ namespace Main::CrashFixes
     void ShutdownImproveTextureStreaming();
     void ExtendWritableResourceSlots(bool enabled);
     void ReportWritableResourceSlots();
-    void ExtendStreamingPools(bool enabled, bool extendAssets, bool optimizeStreamingMemory);
+    void ExtendStreamingPools(bool enabled, bool extendAssets, bool optimizeStreamingMemory, bool extendWeapons);
     void ObserveStreamingPoolStartup();
     void ReportPoolExtensionStatus();
     void ShutdownStreamingPoolOverride();
