@@ -6,10 +6,14 @@
 #include <shlobj.h>
 #include <algorithm>
 #include <atomic>
+#include <array>
+#include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <cwchar>
 #include <iterator>
+#include <initializer_list>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -20,6 +24,11 @@ namespace
 {
     constexpr std::uintptr_t smoothingCameraVtableRva = 0x337EA90;
     constexpr std::uint32_t smoothingModifierHash = 0x1385680D;
+    constexpr std::uint32_t underFireModifierHash = 0xC9B22720;
+    constexpr std::uintptr_t jointShakeVtableRva = 0x337DF30;
+    constexpr std::uintptr_t firstPersonCameraVtableRva = 0x337E770;
+    constexpr std::uintptr_t underFireVtableRva = 0x337E170;
+    constexpr std::uintptr_t gameplayDirectorVtableRva = 0x337EF80;
     constexpr std::size_t smoothingScanBytes = 8 * 1024 * 1024;
 
     struct CameraModifierList
@@ -30,27 +39,61 @@ namespace
     };
 
     bool smoothingDisabled = false;
+    bool swayReductionEnabled = false;
+    bool headBobReductionEnabled = false;
+    bool shakeReductionEnabled = false;
+    bool motionMetadataSupported = false;
+    bool motionScanPending = false;
+    bool motionGameplaySeen = false;
+    enum class CameraMotion { HeadBob, Sway, Shake };
+    struct CameraMotionField
+    {
+        std::size_t offset;
+        float original;
+        float patched;
+    };
+    struct CameraMotionPatch
+    {
+        CameraMotion feature;
+        std::uintptr_t address;
+        std::array<std::uintptr_t, 2> identity;
+        std::vector<CameraMotionField> fields;
+    };
+    std::vector<CameraMotionPatch> cameraMotionPatches;
     std::uintptr_t smoothingScanCursor = 0;
     std::vector<std::uintptr_t> smoothingScanBuffer;
     struct CameraSmoothingTarget
     {
         std::uint32_t cameraHash;
         std::uint32_t modifierSequence[5];
+        bool supportsUnderFire;
+        std::uintptr_t camera = 0;
         CameraModifierList* list = nullptr;
         CameraModifierList original{};
         std::vector<std::uint32_t> entries;
     };
 
     CameraSmoothingTarget smoothingTargets[] = {
-        { 0xFBE36564, { 0xD9A293BF, 0x52264339, smoothingModifierHash, 0x1DFC2FC7, 0xC9B22720 } },
-        { 0xB611DAF3, { 0xA93D4712, 0x52264339, smoothingModifierHash, 0x85B59D8B, 0x19149792 } }
+        { 0xFBE36564, { 0xD9A293BF, 0x52264339, smoothingModifierHash, 0x1DFC2FC7, underFireModifierHash }, true },
+        { 0xB611DAF3, { 0xA93D4712, 0x52264339, smoothingModifierHash, 0x85B59D8B, 0x19149792 }, false }
     };
+
+    bool ShouldFilterCameraModifier(const CameraSmoothingTarget& target, std::uint32_t hash)
+    {
+        return (smoothingDisabled && hash == smoothingModifierHash) ||
+            (swayReductionEnabled && target.supportsUnderFire && hash == underFireModifierHash);
+    }
+
+    bool NeedsCameraModifierPatch(const CameraSmoothingTarget& target)
+    {
+        return !target.list && (smoothingDisabled || (swayReductionEnabled && target.supportsUnderFire));
+    }
 
     bool HasCameraSmoothingWork()
     {
-        return smoothingDisabled && smoothingScanCursor != UINTPTR_MAX &&
-            std::any_of(std::begin(smoothingTargets), std::end(smoothingTargets),
-                [](const CameraSmoothingTarget& target) { return target.list == nullptr; });
+        return smoothingScanCursor != UINTPTR_MAX &&
+            (motionScanPending ||
+                std::any_of(std::begin(smoothingTargets), std::end(smoothingTargets), NeedsCameraModifierPatch));
     }
 
     bool ReadCameraMemory(const void* address, void* output, std::size_t size)
@@ -65,8 +108,178 @@ namespace
         return WriteProcessMemory(GetCurrentProcess(), address, input, size, &written) && written == size;
     }
 
+    bool IsSupportedMotionImage()
+    {
+        const auto image = reinterpret_cast<const std::uint8_t*>(GetModuleHandleW(nullptr));
+        if (!image)
+            return false;
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000)
+            return false;
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(image + dos->e_lfanew);
+        return nt->Signature == IMAGE_NT_SIGNATURE && nt->FileHeader.Machine == IMAGE_FILE_MACHINE_AMD64 &&
+            nt->FileHeader.TimeDateStamp == 0x65EEC92E && nt->OptionalHeader.SizeOfImage == 0x7397600;
+    }
+
+    void ApplyCameraMotionFields(CameraMotion feature, std::uintptr_t address, const char* profile,
+        float scale, std::initializer_list<std::size_t> offsets)
+    {
+        if (std::any_of(cameraMotionPatches.begin(), cameraMotionPatches.end(), [=](const CameraMotionPatch& patch) {
+                return patch.feature == feature && patch.address == address;
+            }))
+            return;
+
+        CameraMotionPatch patch{ feature, address, {}, {} };
+        if (!ReadCameraMemory(reinterpret_cast<const void*>(address), patch.identity.data(), sizeof(patch.identity)))
+            return;
+
+        for (const auto offset : offsets)
+        {
+            float value = 0.0f;
+            if (!ReadCameraMemory(reinterpret_cast<const void*>(address + offset), &value, sizeof(value)) ||
+                !std::isfinite(value) || value < 0.0f || value > 100.0f)
+                return;
+            if (value != 0.0f)
+                patch.fields.push_back({ offset, value, value * scale });
+        }
+
+        if (patch.fields.empty())
+            return;
+
+        cameraMotionPatches.push_back(std::move(patch));
+        auto& fields = cameraMotionPatches.back().fields;
+        auto field = fields.begin();
+        for (; field != fields.end(); ++field)
+        {
+            if (!WriteCameraMemory(reinterpret_cast<void*>(address + field->offset),
+                    &field->patched, sizeof(field->patched)))
+                break;
+        }
+        if (field != fields.end())
+        {
+            fields.erase(field, fields.end());
+            fields.erase(std::remove_if(fields.begin(), fields.end(), [address](const CameraMotionField& written) {
+                auto* fieldAddress = reinterpret_cast<void*>(address + written.offset);
+                float current = 0.0f;
+                return !ReadCameraMemory(fieldAddress, &current, sizeof(current)) || current != written.patched ||
+                    WriteCameraMemory(fieldAddress, &written.original, sizeof(written.original));
+            }), fields.end());
+            Logger::Log("[WARNING] Camera: motion profile write stopped before all fields were applied.");
+            if (fields.empty())
+                cameraMotionPatches.pop_back();
+            return;
+        }
+
+        if (Logger::IsDebugEnabled())
+        {
+            char message[192]{};
+            std::snprintf(message, sizeof(message), "Camera: %s profile=%08X fields=%zu scale=%.2f.",
+                profile, static_cast<unsigned>(cameraMotionPatches.back().identity[1]), fields.size(), scale);
+            Logger::Debug(message);
+        }
+    }
+
+    void RestoreCameraMotion(CameraMotion feature)
+    {
+        cameraMotionPatches.erase(std::remove_if(cameraMotionPatches.begin(), cameraMotionPatches.end(),
+            [feature](CameraMotionPatch& patch) {
+                if (patch.feature != feature)
+                    return false;
+
+                std::array<std::uintptr_t, 2> identity{};
+                if (!ReadCameraMemory(reinterpret_cast<const void*>(patch.address), identity.data(), sizeof(identity)) ||
+                    identity != patch.identity)
+                    return true;
+
+                auto& fields = patch.fields;
+                fields.erase(std::remove_if(fields.begin(), fields.end(), [&patch](const CameraMotionField& field) {
+                    auto* address = reinterpret_cast<void*>(patch.address + field.offset);
+                    float current = 0.0f;
+                    return !ReadCameraMemory(address, &current, sizeof(current)) || current != field.patched ||
+                        WriteCameraMemory(address, &field.original, sizeof(field.original));
+                }), fields.end());
+                if (!fields.empty())
+                    Logger::Log("[WARNING] Camera: could not restore all motion fields.");
+                return fields.empty();
+            }), cameraMotionPatches.end());
+    }
+
+    bool CameraMetadataHasVtable(std::uintptr_t address, std::uintptr_t expected)
+    {
+        std::uintptr_t vtable = 0;
+        return ReadCameraMemory(reinterpret_cast<const void*>(address), &vtable, sizeof(vtable)) && vtable == expected;
+    }
+
+    void ApplyCameraMotionProfile(std::uintptr_t image, std::uintptr_t address,
+        std::uintptr_t vtable, std::uint32_t hash)
+    {
+        if (!motionMetadataSupported || !hash)
+            return;
+
+        const auto memberIs = [=](std::size_t offset, std::uintptr_t rva) {
+            return CameraMetadataHasVtable(address + offset, image + rva);
+        };
+
+        if (vtable == image + firstPersonCameraVtableRva)
+        {
+            if (!(headBobReductionEnabled || swayReductionEnabled || shakeReductionEnabled) ||
+                !memberIs(0x220, 0x337E2A0) ||
+                !memberIs(0x238, 0x337E280) || !memberIs(0x250, 0x337E290) ||
+                !memberIs(0x280, 0x337E290) || !memberIs(0x2B0, 0x337E290) ||
+                !memberIs(0x2E0, 0x337E280) || !memberIs(0x2F8, 0x337E290) ||
+                !memberIs(0x328, 0x337E280) || !memberIs(0x340, 0x337E280))
+                return;
+
+            if (headBobReductionEnabled)
+                ApplyCameraMotionFields(CameraMotion::HeadBob, address, "first-person locomotion", 0.0f,
+                    { 0x264, 0x268, 0x294, 0x298, 0x2C4, 0x2C8, 0x30C, 0x310, 0x334, 0x34C });
+            if (swayReductionEnabled)
+                ApplyCameraMotionFields(CameraMotion::Sway, address, "first-person idle and aim", 0.2f,
+                    { 0x244, 0x2EC });
+            if (shakeReductionEnabled)
+                ApplyCameraMotionFields(CameraMotion::Shake, address, "first-person recoil", 0.2f, { 0x1CC });
+            return;
+        }
+
+        if (headBobReductionEnabled && vtable == image + jointShakeVtableRva &&
+            memberIs(0x20, 0x337DEF0) && memberIs(0x50, 0x337DF00) &&
+            memberIs(0x70, 0x337DF10) && memberIs(0xB0, 0x337DF20))
+        {
+            ApplyCameraMotionFields(CameraMotion::HeadBob, address, "third-person joint shake", 0.001f,
+                { 0xEC, 0xF0, 0xF4, 0x100, 0x104, 0x108 });
+        }
+        if (headBobReductionEnabled && vtable == image + smoothingCameraVtableRva &&
+            memberIs(0x468, 0x337EA50) && memberIs(0x488, 0x337EA60) &&
+            memberIs(0x4A8, 0x337EA70) && memberIs(0x4C8, 0x337EA80))
+        {
+            ApplyCameraMotionFields(CameraMotion::HeadBob, address, "third-person running shake", 0.0f,
+                { 0x474, 0x478 });
+        }
+        if (swayReductionEnabled && vtable == image + underFireVtableRva && hash == underFireModifierHash)
+        {
+            std::array<std::uint32_t, 4> shakeRefs{};
+            if (ReadCameraMemory(reinterpret_cast<const void*>(address + 0x18), shakeRefs.data(), sizeof(shakeRefs)) &&
+                shakeRefs == std::array<std::uint32_t, 4>{ 0x38AEF2A2, 0x6FC852EF, 0x38AEF2A2, 0x8E60C7BF })
+                ApplyCameraMotionFields(CameraMotion::Sway, address, "under-fire anxiety and flinch", 0.2f,
+                    { 0x28, 0x2C, 0x30 });
+        }
+        if (shakeReductionEnabled && vtable == image + gameplayDirectorVtableRva && hash == 0x9C5250F4 &&
+            memberIs(0x270, 0x337EF40) && memberIs(0x2A8, 0x337EF20) && memberIs(0x2E0, 0x337EF30))
+        {
+            ApplyCameraMotionFields(CameraMotion::Shake, address, "gameplay recoil and explosion shake", 0.2f,
+                { 0x1CC, 0x1D0, 0x1DC, 0x1E0, 0x2A0 });
+        }
+    }
+
     bool SetCameraSmoothingList(std::uintptr_t camera, CameraSmoothingTarget& target)
     {
+        const auto image = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+        std::uintptr_t identity[2]{};
+        if (!ReadCameraMemory(reinterpret_cast<const void*>(camera), identity, sizeof(identity)) ||
+            identity[0] != image + smoothingCameraVtableRva ||
+            static_cast<std::uint32_t>(identity[1]) != target.cameraHash)
+            return false;
+
         auto* list = reinterpret_cast<CameraModifierList*>(camera + 0x30);
         CameraModifierList original{};
         if (!ReadCameraMemory(list, &original, sizeof(original)) || !original.entries ||
@@ -80,11 +293,15 @@ namespace
 
         const auto modifier = std::search(entries.begin(), entries.end(),
             std::begin(target.modifierSequence), std::end(target.modifierSequence));
-        if (modifier == entries.end() || std::count(entries.begin(), entries.end(), smoothingModifierHash) != 1)
+        if (modifier == entries.end() || std::count_if(entries.begin(), entries.end(), [&target](std::uint32_t hash) {
+                return ShouldFilterCameraModifier(target, hash);
+            }) != static_cast<int>(smoothingDisabled) + static_cast<int>(swayReductionEnabled && target.supportsUnderFire))
             return false;
 
         auto filtered = entries;
-        filtered.erase(filtered.begin() + (modifier - entries.begin()) + 2);
+        filtered.erase(std::remove_if(filtered.begin(), filtered.end(), [&target](std::uint32_t hash) {
+            return ShouldFilterCameraModifier(target, hash);
+        }), filtered.end());
         const auto count = static_cast<std::uint16_t>(filtered.size());
         if (!WriteCameraMemory(&list->count, &count, sizeof(count)))
             return false;
@@ -95,10 +312,14 @@ namespace
             return false;
         }
 
+        target.camera = camera;
         target.list = list;
         target.original = original;
         target.entries = std::move(entries);
-        Logger::Log("[INFO] DisableCameraSmoothing: third-person camera modifier removed.");
+        if (smoothingDisabled)
+            Logger::Log("[INFO] DisableCameraSmoothing: third-person camera modifier removed.");
+        if (swayReductionEnabled && target.supportsUnderFire)
+            Logger::Log("[INFO] ReduceCameraSway: third-person under-fire modifier removed.");
         return true;
     }
 
@@ -108,9 +329,11 @@ namespace
             return;
 
         CameraModifierList current{};
-        std::vector<std::uint32_t> filtered(target.original.count - 1);
         auto expected = target.entries;
-        expected.erase(std::find(expected.begin(), expected.end(), smoothingModifierHash));
+        expected.erase(std::remove_if(expected.begin(), expected.end(), [&target](std::uint32_t hash) {
+            return ShouldFilterCameraModifier(target, hash);
+        }), expected.end());
+        std::vector<std::uint32_t> filtered(expected.size());
         if (ReadCameraMemory(target.list, &current, sizeof(current)) &&
             current.entries == target.original.entries && current.capacity == target.original.capacity &&
             current.count == filtered.size() &&
@@ -119,7 +342,12 @@ namespace
             WriteCameraMemory(current.entries, target.entries.data(), target.entries.size() * sizeof(target.entries[0])) &&
             WriteCameraMemory(&target.list->count, &target.original.count, sizeof(target.original.count)))
         {
-            Logger::Log("[INFO] DisableCameraSmoothing: third-person camera modifier restored.");
+            Logger::Log("[INFO] Camera: original third-person modifiers restored.");
+        }
+        else
+        {
+            target.camera = 0;
+            Logger::Log("[WARNING] Camera: could not restore the original third-person modifiers.");
         }
 
         target.list = nullptr;
@@ -143,6 +371,8 @@ namespace
         if (smoothingScanBuffer.empty())
             smoothingScanBuffer.resize(smoothingScanBytes / sizeof(std::uintptr_t) + 1);
 
+        const bool scanMotion = motionScanPending;
+        const ULONGLONG scanStarted = GetTickCount64();
         MEMORY_BASIC_INFORMATION region{};
         while (VirtualQuery(reinterpret_cast<const void*>(smoothingScanCursor), &region, sizeof(region)) == sizeof(region))
         {
@@ -159,14 +389,24 @@ namespace
                 const auto words = size / sizeof(std::uintptr_t);
                 for (std::size_t index = 0; index + 1 < words; ++index)
                 {
-                    if (smoothingScanBuffer[index] != vtable)
+                    const auto candidateVtable = smoothingScanBuffer[index];
+                    const auto rva = candidateVtable - image;
+                    if (candidateVtable != vtable && rva != jointShakeVtableRva &&
+                        rva != firstPersonCameraVtableRva && rva != underFireVtableRva &&
+                        rva != gameplayDirectorVtableRva)
                         continue;
 
                     const auto hash = static_cast<std::uint32_t>(smoothingScanBuffer[index + 1]);
-                    for (auto& target : smoothingTargets)
+                    const auto address = cursor + index * sizeof(std::uintptr_t);
+                    if (scanMotion)
+                        ApplyCameraMotionProfile(image, address, candidateVtable, hash);
+                    if (candidateVtable == vtable)
                     {
-                        if (!target.list && target.cameraHash == hash)
-                            SetCameraSmoothingList(cursor + index * sizeof(std::uintptr_t), target);
+                        for (auto& target : smoothingTargets)
+                        {
+                            if (target.cameraHash == hash && NeedsCameraModifierPatch(target))
+                                SetCameraSmoothingList(address, target);
+                        }
                     }
 
                     if (!HasCameraSmoothingWork())
@@ -176,12 +416,28 @@ namespace
                     }
                 }
             }
-            return;
+            if (!scanMotion && GetTickCount64() - scanStarted >= 4)
+                return;
         }
 
         smoothingScanCursor = UINTPTR_MAX;
+        motionScanPending = false;
         std::vector<std::uintptr_t>().swap(smoothingScanBuffer);
-        Logger::Log("[WARNING] DisableCameraSmoothing: one or more matching camera records were unavailable.");
+        if (scanMotion)
+        {
+            const auto count = [](CameraMotion feature) {
+                return std::count_if(cameraMotionPatches.begin(), cameraMotionPatches.end(),
+                    [=](const CameraMotionPatch& patch) { return patch.feature == feature; });
+            };
+            char message[192]{};
+            std::snprintf(message, sizeof(message),
+                "[INFO] Camera: motion profiles patched headBob=%td sway=%td shake=%td scanMs=%llu.",
+                count(CameraMotion::HeadBob), count(CameraMotion::Sway), count(CameraMotion::Shake),
+                static_cast<unsigned long long>(GetTickCount64() - scanStarted));
+            Logger::Log(message);
+        }
+        if (std::any_of(std::begin(smoothingTargets), std::end(smoothingTargets), NeedsCameraModifierPatch))
+            Logger::Log("[WARNING] Camera: one or more matching third-person modifier lists were unavailable.");
     }
 
     constexpr std::uint64_t animpostfxIsRunning = 0x4A123E85D7C4CA0BULL;
@@ -386,13 +642,15 @@ namespace
     constexpr std::uint64_t isLoadingScreenActive = 0x71D4BF5890659B0CULL;
     constexpr std::uint64_t isScreenFadedIn = 0x37F9A426FBCF4AF2ULL;
     constexpr std::uint64_t playerPedId = 0x096275889B8E0EE0ULL;
-    constexpr std::uint64_t isPedOnFoot = 0x01FEE67DB37F59B2ULL;
-    constexpr std::uint64_t isPedOnMount = 0x460BC76A0E10655EULL;
-    constexpr std::uint64_t getMount = 0xE7E11B8DCBED1058ULL;
-    constexpr std::uint64_t getEntitySpeed = 0xFB6BA510A533DF81ULL;
     constexpr std::uint64_t setGameplayCamShakeAmplitude = 0x570E35F5C4A44838ULL;
     constexpr std::uint64_t isGameplayCamShaking = 0xEA4C5F4AA0A4DBEFULL;
     constexpr std::uint64_t stopGameplayCamShaking = 0xE0DE43D290FB65F9ULL;
+    constexpr std::uint64_t stopNamedGameplayCamShake = 0x4285804FD65D8066ULL;
+    constexpr char handShakeName[] = "HAND_SHAKE";
+    constexpr const char* gameplayShakeNames[] = {
+        handShakeName, "DRUNK_SHAKE", "REINFORCED_LASSO_STRUGGLE_SHAKE",
+        "CORRECTOR_SHAKE", "MINIGAME_BOUNTY_SHAKE", "MINIGAME_TRAIN_SHAKE"
+    };
     constexpr std::uint64_t isInCinematicMode = 0x74F1D22EFA71FAB8ULL;
     constexpr std::uint64_t isCinematicCamRendering = 0xBF7C780731AADBF8ULL;
     constexpr std::uint64_t isControlPressed = 0xF3A21BCD95725A4AULL;
@@ -413,15 +671,8 @@ namespace
     bool deadEyeFilterStatusReported = false;
     bool weaponWheelFilterStatusReported = false;
     bool lowHealthFilterStatusReported = false;
-    bool headBobReductionEnabled = false;
-    bool headBobReductionApplied = false;
-    bool headBobStatusReported = false;
-    bool shakeReductionEnabled = false;
-    bool swayReductionEnabled = false;
     bool shakeReductionApplied = false;
-    bool swayStopped = false;
-    bool swayStatusReported = false;
-    ULONGLONG swayObservationStarted = 0;
+    bool activeShakeReported = false;
     ULONGLONG nextVehicleRefresh = 0;
     ULONGLONG manualCameraAllowanceUntil = 0;
     bool gameplayCameraBeforeFocusLoss = false;
@@ -935,37 +1186,12 @@ namespace
         nativeCall();
     }
 
-    bool PedMovingOnFootOrMount(std::uint64_t ped)
+    void StopNamedGameplayShake(const char* name)
     {
-        if (ped == 0)
-            return false;
-
-        nativeInit(isPedOnMount);
-        nativePush64(ped);
-        const bool mounted = static_cast<std::uint32_t>(*nativeCall()) != 0;
-        std::uint64_t entity = ped;
-        if (mounted)
-        {
-            nativeInit(getMount);
-            nativePush64(ped);
-            const auto mount = static_cast<std::uint32_t>(*nativeCall());
-            if (mount != 0)
-                entity = mount;
-        }
-        else
-        {
-            nativeInit(isPedOnFoot);
-            nativePush64(ped);
-            if (static_cast<std::uint32_t>(*nativeCall()) == 0)
-                return false;
-        }
-
-        nativeInit(getEntitySpeed);
-        nativePush64(entity);
-        const std::uint32_t bits = static_cast<std::uint32_t>(*nativeCall());
-        float speed = 0.0f;
-        std::memcpy(&speed, &bits, sizeof(speed));
-        return speed > 0.35f;
+        nativeInit(stopNamedGameplayCamShake);
+        nativePush64(reinterpret_cast<std::uint64_t>(name));
+        nativePush64(1);
+        nativeCall();
     }
 
     void SetShakeAmplitude(float amplitude)
@@ -1082,16 +1308,50 @@ namespace Main::Camera
         bool disableWeaponWheelFilter, bool disableLowHealthFilter)
     {
         enabled = active;
-        if (smoothingDisabled != disableCameraSmoothing)
+        if (headBobReductionEnabled != disableHeadBob || swayReductionEnabled != reduceCameraSway ||
+            shakeReductionEnabled != reduceCameraShake)
         {
-            smoothingDisabled = disableCameraSmoothing;
-            smoothingScanCursor = 0;
-            if (!smoothingDisabled)
-            {
-                RestoreCameraSmoothing();
-                std::vector<std::uintptr_t>().swap(smoothingScanBuffer);
-            }
+            const bool motionRequested = disableHeadBob || reduceCameraSway || reduceCameraShake;
+            const bool motionEnabled = (disableHeadBob && !headBobReductionEnabled) ||
+                (reduceCameraSway && !swayReductionEnabled) || (reduceCameraShake && !shakeReductionEnabled);
+            motionMetadataSupported = motionRequested && IsSupportedMotionImage();
+            motionScanPending = motionMetadataSupported && (motionScanPending || motionEnabled);
+            if (motionScanPending)
+                smoothingScanCursor = 0;
+            if (motionRequested && !motionMetadataSupported)
+                Logger::Log("[WARNING] Camera: motion profiles unavailable for this executable.");
+
+            if (!disableHeadBob)
+                RestoreCameraMotion(CameraMotion::HeadBob);
+            if (!reduceCameraSway)
+                RestoreCameraMotion(CameraMotion::Sway);
+            if (!reduceCameraShake)
+                RestoreCameraMotion(CameraMotion::Shake);
         }
+        if (smoothingDisabled != disableCameraSmoothing || swayReductionEnabled != reduceCameraSway)
+        {
+            const bool smoothingChanged = smoothingDisabled != disableCameraSmoothing;
+            const bool swayChanged = swayReductionEnabled != reduceCameraSway;
+            if (swayChanged)
+                Logger::Log(reduceCameraSway ? "[INFO] ReduceCameraSway: enable requested." :
+                    "[INFO] ReduceCameraSway: disable requested.");
+            RestoreCameraSmoothing();
+            smoothingDisabled = disableCameraSmoothing;
+            swayReductionEnabled = reduceCameraSway;
+            if (smoothingChanged || (swayChanged && reduceCameraSway))
+                smoothingScanCursor = 0;
+            for (auto& target : smoothingTargets)
+            {
+                if (target.camera && NeedsCameraModifierPatch(target) &&
+                    !SetCameraSmoothingList(target.camera, target))
+                    target.camera = 0;
+            }
+            if (swayChanged && swayReductionEnabled && !smoothingTargets[0].list)
+                Logger::Log("[INFO] ReduceCameraSway: searching for the loaded under-fire modifier.");
+            if (!HasCameraSmoothingWork())
+                std::vector<std::uintptr_t>().swap(smoothingScanBuffer);
+        }
+        headBobReductionEnabled = disableHeadBob;
         SetAnimPostFxDisabled(drunkFilterPatch, drunkFilterRecords, disableDrunkFilter);
         SetAnimPostFxDisabled(pauseMenuFilterPatch, pauseMenuFilterRecords, disablePauseMenuFilter);
         eagleEyeFilterDisabled = disableEagleEyeFilter;
@@ -1102,15 +1362,15 @@ namespace Main::Camera
         deadEyeFilterStatusReported = false;
         weaponWheelFilterStatusReported = false;
         lowHealthFilterStatusReported = false;
-        headBobReductionEnabled = disableHeadBob && !reduceCameraShake;
-        headBobReductionApplied = false;
-        headBobStatusReported = false;
+        if (shakeReductionApplied && !reduceCameraShake)
+            SetShakeAmplitude(1.0f);
+        if (!reduceCameraShake)
+            shakeReductionApplied = false;
+        if (shakeReductionEnabled != reduceCameraShake)
+            activeShakeReported = false;
         shakeReductionEnabled = reduceCameraShake;
-        swayReductionEnabled = reduceCameraSway;
-        shakeReductionApplied = false;
-        swayStopped = false;
-        swayStatusReported = false;
-        swayObservationStarted = 0;
+        if (!HasCameraSmoothingWork())
+            std::vector<std::uintptr_t>().swap(smoothingScanBuffer);
         nextVehicleRefresh = 0;
         manualCameraAllowanceUntil = 0;
         gameplayCameraBeforeFocusLoss = false;
@@ -1126,14 +1386,8 @@ namespace Main::Camera
             Logger::Log("[INFO] DisableWeaponWheelFilter: weapon wheel screen effect disabled.");
         if (lowHealthFilterDisabled)
             Logger::Log("[INFO] DisableLowHealthFilter: low-health screen effect disabled.");
-        if (headBobReductionEnabled)
-            Logger::Log("[INFO] DisableHeadBob: movement shake reduction enabled (on foot and mounted).");
-        else if (disableHeadBob && reduceCameraShake)
-            Logger::Log("[INFO] DisableHeadBob: covered by ReduceCameraShake.");
         if (shakeReductionEnabled)
             Logger::Log("[INFO] ReduceCameraShake: enabled.");
-        if (swayReductionEnabled)
-            Logger::Log("[INFO] ReduceCameraSway: enabled.");
     }
 
     bool NeedsFastUpdate()
@@ -1144,6 +1398,9 @@ namespace Main::Camera
     void Shutdown()
     {
         RestoreCameraSmoothing();
+        RestoreCameraMotion(CameraMotion::HeadBob);
+        RestoreCameraMotion(CameraMotion::Sway);
+        RestoreCameraMotion(CameraMotion::Shake);
         SetAnimPostFxDisabled(drunkFilterPatch, drunkFilterRecords, false);
         SetAnimPostFxDisabled(pauseMenuFilterPatch, pauseMenuFilterRecords, false);
         if (focusMonitorStop)
@@ -1153,6 +1410,12 @@ namespace Main::Camera
     void Update()
     {
         UpdateWindowFocusReadiness();
+        if (motionMetadataSupported && !motionGameplaySeen && InvokeBoolean(isGameplayCamRendering))
+        {
+            motionGameplaySeen = true;
+            motionScanPending = true;
+            smoothingScanCursor = 0;
+        }
         UpdateCameraSmoothing();
         UpdateAnimPostFxPatch(drunkFilterPatch, drunkFilterRecords);
         UpdateAnimPostFxPatch(pauseMenuFilterPatch, pauseMenuFilterRecords);
@@ -1173,8 +1436,7 @@ namespace Main::Camera
             if (Logger::IsDebugEnabled())
                 Logger::Log("[DEBUG] FixFullscreenTabOut: background controls restored.");
         }
-        const bool cameraFeaturesEnabled = enabled || headBobReductionEnabled || shakeReductionEnabled ||
-            swayReductionEnabled;
+        const bool cameraFeaturesEnabled = enabled || shakeReductionEnabled || swayReductionEnabled;
         if (!cameraFeaturesEnabled && !eagleEyeFilterDisabled && !deadEyeFilterDisabled &&
             !weaponWheelFilterDisabled && !lowHealthFilterDisabled)
             return;
@@ -1256,78 +1518,37 @@ namespace Main::Camera
 
         if (!gameplayCameraActive)
         {
-            if (shakeReductionApplied || headBobReductionApplied)
+            if (shakeReductionApplied)
                 SetShakeAmplitude(1.0f);
             shakeReductionApplied = false;
-            headBobReductionApplied = false;
             return;
-        }
-
-        if (!enabled && !headBobReductionEnabled && !shakeReductionEnabled && !swayReductionEnabled)
-            return;
-
-        if (swayReductionEnabled)
-        {
-            if (InvokeBoolean(isGameplayCamShaking))
-            {
-                nativeInit(stopGameplayCamShaking);
-                nativePush64(1);
-                nativeCall();
-                if (!swayStopped)
-                {
-                    swayStopped = true;
-                    if (Logger::IsDebugEnabled())
-                        Logger::Log("[DEBUG] ReduceCameraSway: active camera shake stopped.");
-                }
-            }
-
-            if (!swayStatusReported && Logger::IsDebugEnabled())
-            {
-                const ULONGLONG now = GetTickCount64();
-                if (!swayObservationStarted)
-                    swayObservationStarted = now;
-                if (now - swayObservationStarted >= 30000)
-                {
-                    swayStatusReported = true;
-                    Logger::Log(swayStopped ?
-                        "[DEBUG] ReduceCameraSway: native shake stopped." :
-                        "[DEBUG] ReduceCameraSway: no camera shake found in 30s; remaining motion may come from animations.");
-                }
-            }
         }
 
         if (shakeReductionEnabled)
         {
+            const bool observeShake = !activeShakeReported && Logger::IsDebugEnabled();
+            const bool wasShaking = observeShake && InvokeBoolean(isGameplayCamShaking);
+            nativeInit(stopGameplayCamShaking);
+            nativePush64(1);
+            nativeCall();
+            for (const char* name : gameplayShakeNames)
+                StopNamedGameplayShake(name);
+            if (wasShaking && !InvokeBoolean(isGameplayCamShaking))
+            {
+                activeShakeReported = true;
+                Logger::Log("[DEBUG] ReduceCameraShake: active gameplay camera shake stopped.");
+            }
             SetShakeAmplitude(0.0f);
             if (!shakeReductionApplied)
             {
                 shakeReductionApplied = true;
                 if (Logger::IsDebugEnabled())
-                    Logger::Log("[DEBUG] ReduceCameraShake: shake override applied.");
+                    Logger::Log("[DEBUG] ReduceCameraShake: gameplay shake and named shake suppression active.");
             }
         }
-
-        if (headBobReductionEnabled)
+        else if (swayReductionEnabled)
         {
-            nativeInit(playerPedId);
-            const auto ped = static_cast<std::uint32_t>(*nativeCall());
-            const bool shouldSuppress = PedMovingOnFootOrMount(ped);
-            if (shouldSuppress)
-            {
-                SetShakeAmplitude(0.0f);
-                headBobReductionApplied = true;
-                if (!headBobStatusReported && Logger::IsDebugEnabled())
-                {
-                    headBobStatusReported = true;
-                    Logger::Log("[DEBUG] DisableHeadBob: movement shake reduced.");
-                }
-            }
-            else if (headBobReductionApplied)
-            {
-                SetShakeAmplitude(1.0f);
-                headBobReductionApplied = false;
-            }
+            StopNamedGameplayShake(handShakeName);
         }
-
     }
 }

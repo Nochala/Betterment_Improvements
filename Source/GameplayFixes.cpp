@@ -10,6 +10,7 @@
 #include "Main/Headers/ConfigMenu.h"
 #include "Main/Headers/NotifStats.h"
 #include "Main/Headers/Helpers/ModReload.h"
+#include "Main/Headers/Helpers/Language.h"
 #include <windows.h>
 #include <string>
 #include <cmath>
@@ -255,6 +256,9 @@ namespace
         GetPrivateProfileStringW(L"General", L"DebugLogging", L"", existing, 8, path.c_str());
         if (existing[0] == L'\0')
             success = WriteIniValue(path, L"General", L"DebugLogging", L"false") && success;
+
+        if (ReadIniString(path, L"General", L"Language", L"").empty())
+            success = WriteIniValue(path, L"General", L"Language", L"auto") && success;
 
         if (ReadIniString(path, L"General", L"FramerateCap", L"").empty())
             success = WriteIniValue(path, L"General", L"FramerateCap", L"false") && success;
@@ -761,6 +765,9 @@ namespace
         if (existing[0] == L'\0')
             success = WriteIniValue(path, L"Diagnostics", L"CrashDiagnostics", L"false") && success;
 
+        if (ReadIniString(path, L"Diagnostics", L"CrashDiagnosticsGraphicsHooks", L"").empty())
+            success = WriteIniValue(path, L"Diagnostics", L"CrashDiagnosticsGraphicsHooks", L"false") && success;
+
         const wchar_t* obsoleteGraphicsSettings[][2] =
         {
             { L"Visual", L"FixShadowFlickering" },
@@ -963,6 +970,7 @@ namespace
         { L"Ambience", L"DisableCombatMusic", &GameplayFixes::Settings::disableCombatMusic, false },
         { L"Ambience", L"DisableWantedMusic", &GameplayFixes::Settings::disableWantedMusic, false },
         { L"Diagnostics", L"CrashDiagnostics", &GameplayFixes::Settings::crashDiagnostics, false },
+        { L"Diagnostics", L"CrashDiagnosticsGraphicsHooks", &GameplayFixes::Settings::crashDiagnosticsGraphicsHooks, false },
     };
 
     bool MatchesSetting(const wchar_t* first, const wchar_t* second)
@@ -1145,6 +1153,7 @@ namespace GameplayFixes
             ", DisableCombatMusic=" + (settings.disableCombatMusic ? "true" : "false") +
             ", DisableWantedMusic=" + (settings.disableWantedMusic ? "true" : "false") +
             ", CrashDiagnostics=" + (settings.crashDiagnostics ? "true" : "false") +
+            ", CrashDiagnosticsGraphicsHooks=" + (settings.crashDiagnosticsGraphicsHooks ? "true" : "false") +
             ".").c_str());
         Main::InitializeEarly(settings);
         Logger::Log("[SUCCESS] Early startup: complete.");
@@ -1163,7 +1172,9 @@ namespace GameplayFixes
         Logger::LogStartup();
         Main::Initialize(settings);
         nextOtherUpdateAt = 0;
-        Main::ConfigMenu::Initialize(GetIniPath(), settings);
+        const auto iniPath = GetIniPath();
+        Main::Language::LoadCatalog(iniPath);
+        Main::ConfigMenu::Initialize(iniPath, settings);
         Main::NotifStats::Configure(settings.notification, settings.settingsMenu, settings.menuKey, settings.menuModifier);
         Logger::Log("[SUCCESS] Gameplay features: initialized.");
     }
@@ -1234,6 +1245,7 @@ namespace GameplayFixes
             *restartNeeded = restartRequired;
         Logger::SetEnabled(logging);
         Logger::SetDebugEnabled(debugLogging);
+        Main::Language::LoadCatalog(iniPath);
         Main::ConfigMenu::Initialize(iniPath, settings);
         Main::NotifStats::Configure(settings.notification, settings.settingsMenu, settings.menuKey, settings.menuModifier);
         Logger::Log(restartRequired ?

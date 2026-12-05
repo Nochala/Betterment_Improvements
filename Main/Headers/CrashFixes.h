@@ -8,7 +8,7 @@ namespace Main::CrashFixes
     void ExtendPedMemoryLimits(bool enabled);
     void ObservePedMemoryLimits();
     void ShutdownPackfileLimits();
-    void InitializeCrashDiagnostics(bool enabled);
+    void InitializeCrashDiagnostics(bool enabled, bool graphicsHooks);
     void InitializeFramerateCap(int fps);
     void SetFramerateLimit(int fps);
     void InitializeScreenSpaceShadowFix(bool enabled);

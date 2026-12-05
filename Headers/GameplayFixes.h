@@ -24,6 +24,7 @@ namespace GameplayFixes
         bool extendPedMemoryLimits = true;
         bool extendWeaponLimits = true;
         bool crashDiagnostics = false;
+        bool crashDiagnosticsGraphicsHooks = false;
         bool extendStreamingPools = true;
         bool optimizeStreamingMemory = true;
         bool extendAssetPools = true;

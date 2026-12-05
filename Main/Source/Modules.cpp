@@ -1072,6 +1072,8 @@ namespace Main
 {
     void InitializeEarly(const GameplayFixes::Settings& settings)
     {
+        CrashFixes::InitializeCrashDiagnostics(settings.enabled && settings.crashDiagnostics,
+            settings.crashDiagnosticsGraphicsHooks);
         if (settings.enabled && settings.scriptHookV2CrashFix)
             Camera::PrepareScriptHookV2Config();
         Camera::InitializeWindowFocus(settings.enabled && settings.fixFullscreenTabOut,
@@ -1079,8 +1081,9 @@ namespace Main
         CrashFixes::ExtendHeapLimits(settings.enabled && settings.extendHeapLimits);
         CrashFixes::ExtendPackfileLimits(settings.enabled && settings.extendPackfileLimits);
         CrashFixes::ExtendPedMemoryLimits(settings.enabled && settings.extendPedMemoryLimits);
-        CrashFixes::InitializeCrashDiagnostics(settings.enabled && settings.crashDiagnostics);
-        CrashFixes::InitializeFramerateCap(settings.enabled && settings.framerateCap ? settings.framerateLimit : 0);
+
+        if (settings.enabled)
+            CrashFixes::InitializeFramerateCap(settings.framerateCap ? settings.framerateLimit : 0);
         CrashFixes::InitializeScreenSpaceShadowFix(settings.enabled && settings.screenSpaceShadowFix);
         Display::InitializeCameraFovOffset(settings.enabled, settings.cameraFovOffset);
         DLSS::Initialize(settings.enabled && settings.enableDLSSAutoExposure);

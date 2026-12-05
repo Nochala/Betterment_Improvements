@@ -1,4 +1,5 @@
 #include "CrashFixes.h"
+#include "ShaderCaching.h"
 #include "../../Headers/Logger.h"
 #include <windows.h>
 #include "main.h"
@@ -7,6 +8,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cwchar>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <limits>
@@ -373,8 +375,9 @@ namespace
     static_assert(sizeof(ShadowShaderModuleCreateInfo) == 40);
 
     using ShadowCreateShaderModule = std::int32_t(WINAPI*)(void*, const ShadowShaderModuleCreateInfo*, const void*, void**);
-    std::atomic<ShadowCreateShaderModule> shadowOriginalCreateShaderModule{ nullptr };
+    std::atomic<ShadowCreateShaderModule> shadowObservedCreateShaderModule{ nullptr };
     std::atomic<bool> screenSpaceShadowFixEnabled{ false };
+    std::atomic<bool> vulkanShadowFixEnabled{ false };
     std::atomic<bool> gfxDiagnosticsHooksEnabled{ false };
     std::atomic<unsigned int> shadowPatchedVariants{ 0 };
     constexpr unsigned int shadowStatusPresentLimit = 120;
@@ -453,6 +456,32 @@ namespace
         }
     }
 
+    void ReportLoadedModules()
+    {
+        HMODULE modules[1024] = {};
+        DWORD needed = 0;
+        if (!K32EnumProcessModules(GetCurrentProcess(), modules, sizeof(modules), &needed))
+        {
+            WriteGFXTrace("[MODULE_MAP] Enumeration failed.\r\n");
+            return;
+        }
+
+        const auto count = (std::min)(static_cast<std::size_t>(needed), sizeof(modules)) / sizeof(HMODULE);
+        char line[384] = {};
+        std::snprintf(line, sizeof(line), "[MODULE_MAP] tick=%llu count=%zu truncated=%s\r\n",
+            static_cast<unsigned long long>(GetTickCount64()), count, needed > sizeof(modules) ? "yes" : "no");
+        WriteGFXTrace(line);
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            char name[MAX_PATH] = {};
+            if (!K32GetModuleBaseNameA(GetCurrentProcess(), modules[i], name, MAX_PATH))
+                continue;
+            std::snprintf(line, sizeof(line), "[MODULE] base=%p name=%s\r\n",
+                static_cast<void*>(modules[i]), name);
+            WriteGFXTrace(line);
+        }
+    }
+
     void DescribeCrashLocation(const void* address, char (&buffer)[128])
     {
         MEMORY_BASIC_INFORMATION region = {};
@@ -491,6 +520,10 @@ namespace
         case EXCEPTION_IN_PAGE_ERROR:
         case EXCEPTION_ILLEGAL_INSTRUCTION:
         case EXCEPTION_PRIV_INSTRUCTION:
+        case EXCEPTION_DATATYPE_MISALIGNMENT:
+        case EXCEPTION_NONCONTINUABLE_EXCEPTION:
+        case EXCEPTION_ARRAY_BOUNDS_EXCEEDED:
+        case EXCEPTION_INT_OVERFLOW:
         case EXCEPTION_INT_DIVIDE_BY_ZERO:
         case EXCEPTION_FLT_DIVIDE_BY_ZERO:
         case EXCEPTION_FLT_INVALID_OPERATION:
@@ -867,8 +900,8 @@ namespace
     {
         using Clock = std::chrono::steady_clock;
         using TimerTicks = std::chrono::duration<long long, std::ratio<1, 10000000>>;
-        Clock::time_point lastSubmission{};
-        const void* lastTarget = nullptr;
+        Clock::time_point nextDeadline{};
+        Clock::duration interval{};
         HANDLE timer = nullptr;
         bool triedTimer = false;
         int lastLimit = 0;
@@ -879,61 +912,78 @@ namespace
                 CloseHandle(timer);
         }
 
-        void Wait(const void* target)
+        void Wait()
         {
             const int limit = framerateLimit.load(std::memory_order_relaxed);
-            if (!limit)
+            if (limit <= 0)
             {
                 lastLimit = 0;
                 return;
             }
 
-            if (limit == lastLimit && target == lastTarget)
+            if (limit != lastLimit)
             {
-                const auto interval = std::chrono::ceil<Clock::duration>(std::chrono::duration<double>(1.0 / limit));
-                const auto deadline = lastSubmission + interval;
-                auto remaining = deadline - Clock::now();
-                constexpr auto spinMargin = std::chrono::microseconds(250);
-                if (remaining > spinMargin)
-                {
-                    if (!triedTimer)
-                    {
-                        timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                            TIMER_MODIFY_STATE | SYNCHRONIZE);
-                        triedTimer = true;
-                    }
-                    if (timer)
-                    {
-                        LARGE_INTEGER due{};
-                        due.QuadPart = -std::chrono::ceil<TimerTicks>(remaining - spinMargin).count();
-                        if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE))
-                            WaitForSingleObject(timer, INFINITE);
-                    }
-                }
-
-                while ((remaining = deadline - Clock::now()) > Clock::duration::zero())
-                {
-                    if (framerateLimit.load(std::memory_order_relaxed) != limit)
-                        break;
-                    if (remaining > std::chrono::milliseconds(1))
-                        SwitchToThread();
-                    else
-                        YieldProcessor();
-                }
+                interval = std::chrono::ceil<Clock::duration>(std::chrono::duration<double>(1.0 / limit));
+                nextDeadline = Clock::now() + interval;
+                lastLimit = limit;
+                return;
             }
 
-            lastSubmission = Clock::now();
-            lastTarget = target;
-            lastLimit = limit;
+            const auto spinMargin = std::clamp(interval / 24,
+                Clock::duration(std::chrono::microseconds(100)), Clock::duration(std::chrono::microseconds(750)));
+            if (!triedTimer && nextDeadline - Clock::now() > spinMargin)
+            {
+                timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_MODIFY_STATE | SYNCHRONIZE);
+                triedTimer = true;
+            }
+
+            const auto sleepTime = nextDeadline - Clock::now() - spinMargin;
+            if (timer && sleepTime > Clock::duration::zero())
+            {
+                LARGE_INTEGER due{};
+                due.QuadPart = -std::chrono::ceil<TimerTicks>(sleepTime).count();
+                if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE))
+                    WaitForSingleObject(timer, INFINITE);
+            }
+
+            auto now = Clock::now();
+            while (now < nextDeadline)
+            {
+                if (framerateLimit.load(std::memory_order_relaxed) != limit)
+                {
+                    lastLimit = 0;
+                    return;
+                }
+                if (nextDeadline - now > std::chrono::milliseconds(1))
+                    SwitchToThread();
+                else
+                    YieldProcessor();
+                now = Clock::now();
+            }
+
+            const auto maxCorrection = (std::min)(interval / 8,
+                Clock::duration(std::chrono::milliseconds(1)));
+            nextDeadline = (now - nextDeadline > maxCorrection ? now : nextDeadline) + interval;
         }
     };
 
-    void PaceDXGIPresent(IDXGISwapChain* chain, UINT flags)
+    constexpr std::uintptr_t frameUpdateCallRva = 0x169E99;
+    constexpr std::uintptr_t frameUpdateRva = 0x160EEC;
+    constexpr std::uint8_t frameUpdateCall[]{ 0xCF, 0xE8, 0x4E, 0x70, 0xFF, 0xFF, 0xEB, 0x2A };
+    LONG64 frameUpdateReplacement = 0;
+
+    bool InstallFrameUpdateHook();
+    void RemoveFrameUpdateHook();
+
+    int PaceFrameUpdate(void* state)
     {
-        if (flags & DXGI_PRESENT_TEST)
-            return;
+        using Update = int(*)(void*);
+        static const auto original = reinterpret_cast<Update>(
+            reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)) + frameUpdateRva);
         thread_local FramePacer pacer;
-        pacer.Wait(chain);
+        pacer.Wait();
+        return original(state);
     }
 
     void GFXPresentBegin()
@@ -959,7 +1009,6 @@ namespace
         if (insideDXGIPresent)
             return original(chain, sync, flags);
         insideDXGIPresent = true;
-        PaceDXGIPresent(chain, flags);
         const bool diagnostics = gfxDiagnosticsHooksEnabled.load();
         if (diagnostics)
             GFXPresentBegin();
@@ -986,7 +1035,6 @@ namespace
         if (insideDXGIPresent)
             return original(chain, sync, flags, parameters);
         insideDXGIPresent = true;
-        PaceDXGIPresent(chain, flags);
         const bool diagnostics = gfxDiagnosticsHooksEnabled.load();
         if (diagnostics)
             GFXPresentBegin();
@@ -1443,7 +1491,6 @@ namespace
     }
 
     constexpr std::uintptr_t shadowD3D12DeviceRva = 0x0571B570;
-    constexpr std::uintptr_t shadowD3D12LibraryRva = 0x05724168;
     constexpr std::uintptr_t shadowD3D12PipelineIidRva = 0x0362C130;
     constexpr std::size_t shadowStreamCapacity = 4096;
 
@@ -1545,6 +1592,41 @@ namespace
         return variant;
     }
 
+    void GFXLogShadowDispatch(const char* operation, const char* event, const void* previous, const void* target)
+    {
+        static std::atomic<unsigned int> reports{ 0 };
+        if (!Logger::IsDebugEnabled() || reports.load(std::memory_order_relaxed) >= 24 ||
+            reports.fetch_add(1, std::memory_order_relaxed) >= 24)
+            return;
+
+        char message[224]{};
+        std::snprintf(message, sizeof(message),
+            "ScreenSpaceShadowFix: %s %s (previous=%p, target=%p, thread=%lu).",
+            operation, event, previous, target, GetCurrentThreadId());
+        Logger::Debug(message);
+    }
+
+    template<typename Function>
+    Function GFXObserveShadowTarget(const char* operation, std::atomic<Function>& observed,
+        Function target, Function wrapper)
+    {
+        if (target == wrapper)
+        {
+            GFXLogShadowDispatch(operation, "resolved to Betterment's wrapper", nullptr,
+                reinterpret_cast<const void*>(target));
+            return nullptr;
+        }
+
+        if (target)
+        {
+            const auto previous = observed.exchange(target, std::memory_order_relaxed);
+            if (previous && previous != target)
+                GFXLogShadowDispatch(operation, "changed dispatch target",
+                    reinterpret_cast<const void*>(previous), reinterpret_cast<const void*>(target));
+        }
+        return target;
+    }
+
     void GFXReportShadowPipeline(unsigned int variant, HRESULT result, void** output)
     {
         if (FAILED(result))
@@ -1568,24 +1650,38 @@ namespace
         }
     }
 
+    bool GFXTryCreateShadowPipeline(GFXCreatePipelineStateFunction create, ID3D12Device2* device,
+        const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID iid, void** output, HRESULT& result)
+    {
+        alignas(void*) std::uint8_t bytes[shadowStreamCapacity];
+        const auto variant = GFXPrepareShadowStream(desc, bytes);
+        if (!variant)
+            return false;
+
+        const D3D12_PIPELINE_STATE_STREAM_DESC modified{ desc->SizeInBytes, bytes };
+        void* replacement = nullptr;
+        result = create(device, &modified, iid, &replacement);
+        GFXReportShadowPipeline(variant, result, &replacement);
+        if (FAILED(result) || !replacement)
+            return false;
+
+        *output = replacement;
+        return true;
+    }
+
     HRESULT STDMETHODCALLTYPE GFXCreateShadowPipelineState(ID3D12Device2* device,
         const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID iid, void** output)
     {
-        const auto original = GFXGetComMethod<GFXCreatePipelineStateFunction>(device, d3d12CreatePipelineStateSlot);
+        static std::atomic<GFXCreatePipelineStateFunction> observed{ nullptr };
+        const auto original = GFXObserveShadowTarget("DX12 CreatePipelineState", observed,
+            GFXGetComMethod<GFXCreatePipelineStateFunction>(device, d3d12CreatePipelineStateSlot),
+            &GFXCreateShadowPipelineState);
+        if (!original)
+            return E_FAIL;
+        HRESULT result = E_FAIL;
         if (screenSpaceShadowFixEnabled.load() && output &&
-            !GFXReadShadowInterface<ID3D12PipelineLibrary1>(shadowD3D12LibraryRva))
-        {
-            alignas(void*) std::uint8_t bytes[shadowStreamCapacity];
-            const auto variant = GFXPrepareShadowStream(desc, bytes);
-            if (variant)
-            {
-                const D3D12_PIPELINE_STATE_STREAM_DESC modified{ desc->SizeInBytes, bytes };
-                const auto result = original(device, &modified, iid, output);
-                GFXReportShadowPipeline(variant, result, output);
-                if (SUCCEEDED(result) && *output)
-                    return result;
-            }
-        }
+            GFXTryCreateShadowPipeline(original, device, desc, iid, output, result))
+            return result;
         return original(device, desc, iid, output);
     }
 
@@ -1594,23 +1690,23 @@ namespace
     {
         using LoadPipeline = HRESULT(STDMETHODCALLTYPE*)(ID3D12PipelineLibrary1*, LPCWSTR,
             const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**);
-        const auto original = GFXGetComMethod<LoadPipeline>(library, 13);
+        static std::atomic<LoadPipeline> observed{ nullptr };
+        const auto original = GFXObserveShadowTarget("DX12 LoadPipeline", observed,
+            GFXGetComMethod<LoadPipeline>(library, 13), &GFXLoadShadowPipeline);
+        if (!original)
+            return E_FAIL;
         if (screenSpaceShadowFixEnabled.load() && output)
         {
-            alignas(void*) std::uint8_t bytes[shadowStreamCapacity];
-            const auto variant = GFXPrepareShadowStream(desc, bytes);
-            if (variant)
+            auto* device = GFXReadShadowInterface<ID3D12Device2>(shadowD3D12DeviceRva);
+            if (device)
             {
-                auto* device = GFXReadShadowInterface<ID3D12Device2>(shadowD3D12DeviceRva);
-                if (device)
-                {
-                    const auto create = GFXGetComMethod<GFXCreatePipelineStateFunction>(device, d3d12CreatePipelineStateSlot);
-                    const D3D12_PIPELINE_STATE_STREAM_DESC modified{ desc->SizeInBytes, bytes };
-                    const auto result = create(device, &modified, iid, output);
-                    GFXReportShadowPipeline(variant, result, output);
-                    if (SUCCEEDED(result) && *output)
-                        return result;
-                }
+                static std::atomic<GFXCreatePipelineStateFunction> observedCreate{ nullptr };
+                const auto create = GFXObserveShadowTarget("DX12 LoadPipeline replacement creation", observedCreate,
+                    GFXGetComMethod<GFXCreatePipelineStateFunction>(device, d3d12CreatePipelineStateSlot),
+                    &GFXCreateShadowPipelineState);
+                HRESULT result = E_FAIL;
+                if (create && GFXTryCreateShadowPipeline(create, device, desc, iid, output, result))
+                    return result;
             }
         }
         return original(library, name, desc, iid, output);
@@ -1774,17 +1870,12 @@ namespace
         const auto original = gfxOriginalVkQueuePresent.load();
         if (!original)
             return -3;
-        if (info)
-        {
-            thread_local FramePacer pacer;
-            pacer.Wait(queue);
-        }
         const std::int32_t result = original(queue, info);
         if (result == 0 || result == 1000001003)
         {
             if (gfxDiagnosticsHooksEnabled.load())
                 RecordCacheNodeTiming(CacheNodeTimingSource::Vulkan);
-            if (screenSpaceShadowFixEnabled.load() && shadowPatchedVariants.load() == 0 &&
+            if (vulkanShadowFixEnabled.load() && shadowPatchedVariants.load() == 0 &&
                 shadowStatusPresents.load() < shadowStatusPresentLimit &&
                 shadowStatusPresents.fetch_add(1) == shadowStatusPresentLimit - 1 &&
                 shadowPatchedVariants.load() == 0)
@@ -1810,17 +1901,28 @@ namespace
     std::int32_t WINAPI InterceptShadowCreateShaderModule(void* device, const ShadowShaderModuleCreateInfo* info,
         const void* allocator, void** module)
     {
-        auto original = shadowOriginalCreateShaderModule.load();
+        ShadowCreateShaderModule original = nullptr;
         if (const auto getDeviceProc = gfxOriginalVkGetDeviceProcAddr.load())
         {
             const auto deviceProc = reinterpret_cast<ShadowCreateShaderModule>(getDeviceProc(device, "vkCreateShaderModule"));
-            if (deviceProc && deviceProc != &InterceptShadowCreateShaderModule)
-                original = deviceProc;
+            original = GFXObserveShadowTarget("Vulkan vkCreateShaderModule", shadowObservedCreateShaderModule,
+                deviceProc, &InterceptShadowCreateShaderModule);
         }
         if (!original)
+        {
+            const auto loader = GetModuleHandleW(L"vulkan-1.dll");
+            const auto dispatch = loader ? reinterpret_cast<ShadowCreateShaderModule>(
+                GetProcAddress(loader, "vkCreateShaderModule")) : nullptr;
+            static std::atomic<bool> loggedFallback{ false };
+            if (Logger::IsDebugEnabled() && !loggedFallback.exchange(true))
+                GFXLogShadowDispatch("Vulkan vkCreateShaderModule", "using loader fallback", nullptr,
+                    reinterpret_cast<const void*>(dispatch));
+            original = dispatch;
+        }
+        if (!original || original == &InterceptShadowCreateShaderModule)
             return -3;
 
-        if (screenSpaceShadowFixEnabled.load() && info && info->sType == 16 && info->pCode && module &&
+        if (vulkanShadowFixEnabled.load() && info && info->sType == 16 && info->pCode && module &&
             (info->codeSize == 25184 || info->codeSize == 74732) && info->pCode[0] == 0x07230203u)
         {
             std::uint64_t hash = 14695981039346656037ull;
@@ -1867,23 +1969,22 @@ namespace
             return address;
         if (std::strcmp(name, "vkGetInstanceProcAddr") == 0)
         {
-            gfxOriginalVkGetInstanceProcAddr.store(reinterpret_cast<GFXVulkanGetProcFunction>(address));
+            GFXObserveShadowTarget("Vulkan vkGetInstanceProcAddr", gfxOriginalVkGetInstanceProcAddr,
+                reinterpret_cast<GFXVulkanGetProcFunction>(address), &GFXInterceptVkGetInstanceProcAddr);
             return reinterpret_cast<FARPROC>(&GFXInterceptVkGetInstanceProcAddr);
         }
         if (std::strcmp(name, "vkGetDeviceProcAddr") == 0)
         {
-            gfxOriginalVkGetDeviceProcAddr.store(reinterpret_cast<GFXVulkanGetProcFunction>(address));
+            GFXObserveShadowTarget("Vulkan vkGetDeviceProcAddr", gfxOriginalVkGetDeviceProcAddr,
+                reinterpret_cast<GFXVulkanGetProcFunction>(address), &GFXInterceptVkGetDeviceProcAddr);
             return reinterpret_cast<FARPROC>(&GFXInterceptVkGetDeviceProcAddr);
         }
-        if (screenSpaceShadowFixEnabled.load() && std::strcmp(name, "vkCreateShaderModule") == 0)
+        if (vulkanShadowFixEnabled.load() && std::strcmp(name, "vkCreateShaderModule") == 0)
         {
-            const auto original = reinterpret_cast<ShadowCreateShaderModule>(address);
-            if (original != &InterceptShadowCreateShaderModule)
-                shadowOriginalCreateShaderModule.store(original);
             return reinterpret_cast<FARPROC>(&InterceptShadowCreateShaderModule);
         }
         const bool diagnosticsEnabled = gfxDiagnosticsHooksEnabled.load();
-        if (std::strcmp(name, "vkQueuePresentKHR") == 0)
+        if (diagnosticsEnabled && std::strcmp(name, "vkQueuePresentKHR") == 0)
         {
             const auto original = reinterpret_cast<GFXVulkanPresentFunction>(address);
             if (original != &GFXInterceptVkQueuePresent)
@@ -1950,7 +2051,7 @@ namespace
             }
             return reinterpret_cast<FARPROC>(&GFXInterceptD3D12CreateDevice);
         }
-        if (module == GetModuleHandleW(L"dxgi.dll"))
+        if (diagnostics && module == GetModuleHandleW(L"dxgi.dll"))
         {
             if (std::strcmp(name, "CreateDXGIFactory") == 0)
             {
@@ -2188,7 +2289,9 @@ namespace
 
     DWORD WINAPI GFXWatchdogThread(LPVOID)
     {
+        const ULONGLONG started = GetTickCount64();
         ULONGLONG lastReport = 0;
+        bool startupDelayReported = false;
         bool suspectedHang = false;
         while (InterlockedCompareExchange(&gfxWatchdogEnabled, 0, 0) != 0)
         {
@@ -2210,6 +2313,17 @@ namespace
             if (foreground)
                 GetWindowThreadProcessId(foreground, &foregroundProcess);
             const bool focused = foregroundProcess == GetCurrentProcessId();
+            if (!startupDelayReported && updates == 0 && now - started >= 60000)
+            {
+                startupDelayReported = true;
+                WriteGFXTrace("[STARTUP_DELAY] No gameplay heartbeat after 60 seconds; loading may still be in progress.\r\n");
+                DWORD windowThread = 0;
+                if (focused)
+                    windowThread = GetWindowThreadProcessId(foreground, nullptr);
+                GFXSnapshotHungThread("game window", windowThread);
+                ReportLoadedModules();
+                GFXFlushTrace();
+            }
             const bool stalledTogether = updates > 0 && finished > 0 &&
                 scriptAge >= 15000 && presentAge >= 15000;
             const bool blockedPresent = focused && inflight > 0 && blockedAge >= 15000;
@@ -2242,6 +2356,8 @@ namespace
             suspectedHang = possibleHang;
             if (lastReport != 0 && now - lastReport < 15000)
                 continue;
+            if (lastReport == 0)
+                ReportLoadedModules();
             lastReport = now;
             char line[512] = {};
             std::snprintf(line, sizeof(line),
@@ -2281,7 +2397,7 @@ namespace
 
 namespace Main::CrashFixes
 {
-    void InitializeCrashDiagnostics(bool enabled)
+    void InitializeCrashDiagnostics(bool enabled, bool graphicsHooks)
     {
         if (!enabled || gfxExceptionHandler)
             return;
@@ -2313,10 +2429,19 @@ namespace Main::CrashFixes
             return;
         }
 
-        WriteGFXTrace("[INFO] BettermentImprovements opt-in crash diagnostics: exceptions, graphics API and process exit events; "
-            "no rendering or pipeline-cache changes applied.\r\n"
+        WriteGFXTrace(graphicsHooks ?
+            "[MODE] Extended crash diagnostics with graphics and process-exit hooks.\r\n" :
+            "[MODE] Passive crash diagnostics. Graphics hooks and DRED are disabled.\r\n");
+        WriteGFXTrace(
             "[INFO] First-chance exceptions may be handled; a recorded exception is not proof of a fatal crash.\r\n"
             "[INFO] Stack frames are best-effort addresses, not verified source symbols.\r\n");
+        const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        if (ntdll)
+        {
+            gfxLookupUnwindEntry = reinterpret_cast<LookupUnwindEntry>(GetProcAddress(ntdll, "RtlLookupFunctionEntry"));
+            gfxUnwindFrame = reinterpret_cast<UnwindFrame>(GetProcAddress(ntdll, "RtlVirtualUnwind"));
+        }
+        gfxExceptionHandler = AddVectoredExceptionHandler(1, TraceGraphicsException);
         ReportGraphicsModules("early startup");
         const auto* image = reinterpret_cast<const std::uint8_t*>(GetModuleHandleW(nullptr));
         const IMAGE_NT_HEADERS64* nt = nullptr;
@@ -2330,22 +2455,20 @@ namespace Main::CrashFixes
                 static_cast<unsigned long long>(GetTickCount64()));
             WriteGFXTrace(build);
         }
-        GFXConfigureDRED();
-        gfxDiagnosticsHooksEnabled.store(true);
-        const unsigned int imports = GFXInstallImportHooks();
+        ReportLoadedModules();
+        unsigned int imports = 0;
+        if (graphicsHooks && gfxExceptionHandler)
+        {
+            GFXConfigureDRED();
+            gfxDiagnosticsHooksEnabled.store(true);
+            imports = GFXInstallImportHooks();
+        }
         if (imports && Logger::IsDebugEnabled())
             InitializeCacheNodeDiagnostics();
         char hookStatus[180] = {};
         std::snprintf(hookStatus, sizeof(hookStatus), "[HOOK_STATUS] RDR2.exe import hooks installed=%u/5\r\n", imports);
         WriteGFXTrace(hookStatus);
         GFXFlushTrace();
-        const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-        if (ntdll)
-        {
-            gfxLookupUnwindEntry = reinterpret_cast<LookupUnwindEntry>(GetProcAddress(ntdll, "RtlLookupFunctionEntry"));
-            gfxUnwindFrame = reinterpret_cast<UnwindFrame>(GetProcAddress(ntdll, "RtlVirtualUnwind"));
-        }
-        gfxExceptionHandler = AddVectoredExceptionHandler(0, TraceGraphicsException);
         if (gfxExceptionHandler)
         {
             gfxWatchdogStop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -2367,7 +2490,7 @@ namespace Main::CrashFixes
                 WriteGFXTrace("[WARNING] Watchdog event creation failed.\r\n");
             char status[240] = {};
             std::snprintf(status, sizeof(status),
-                "[SUCCESS] CrashDiagnostics: exception/graphics tracer installed; watchdog=%s, RDR2 import hooks=%u/5, DRED=%s; output=BettermentImprovements\\BettermentImprovements_CrashDiagnostics.log.",
+                "[SUCCESS] CrashDiagnostics: exception tracer installed; watchdog=%s, RDR2 import hooks=%u/5, DRED=%s; output=BettermentImprovements\\BettermentImprovements_CrashDiagnostics.log.",
                 gfxWatchdogThread ? "enabled" : "unavailable", imports,
                 InterlockedCompareExchange(&gfxDredConfigured, 0, 0) ? "enabled" :
                 InterlockedCompareExchange(&gfxDredAttempted, 0, 0) ? "unavailable" : "pending DX12 device");
@@ -2376,7 +2499,6 @@ namespace Main::CrashFixes
         else
         {
             Logger::Log("[WARNING] CrashDiagnostics: exception handler setup failed.");
-            GFXRemoveImportHooks();
             CloseHandle(gfxTraceFile);
             gfxTraceFile = INVALID_HANDLE_VALUE;
         }
@@ -2397,6 +2519,7 @@ namespace Main::CrashFixes
         if (gfxExceptionHandler)
         {
             ReportGraphicsModules("gameplay initialization");
+            ReportLoadedModules();
             char line[180] = {};
             std::snprintf(line, sizeof(line),
                 "[EXCEPTION_STATUS] capturedUniqueFirstChance=%u limit=24 (not necessarily fatal)\r\n",
@@ -2415,9 +2538,14 @@ namespace Main::CrashFixes
 
     void InitializeFramerateCap(int fps)
     {
+        if (!InstallFrameUpdateHook())
+        {
+            Logger::Log("[WARNING] Framerate Cap: gameplay update hook could not be installed for this executable.");
+            return;
+        }
+
         SetFramerateLimit(fps);
-        if (!gfxImports[0].slot && !GFXInstallImportHooks(true))
-            Logger::Log("[WARNING] Framerate Cap: presentation lookup hook could not be installed.");
+        Logger::Log("[SUCCESS] Framerate Cap: gameplay update hook installed.");
     }
 
     void SetFramerateLimit(int fps)
@@ -2430,20 +2558,29 @@ namespace Main::CrashFixes
         if (!enabled || screenSpaceShadowFixEnabled.exchange(true))
             return;
 
-        const bool dx12 = GFXInstallDX12ShadowCallsites();
-        const bool vulkan = gfxImports[0].slot || GFXInstallImportHooks(true);
+        const char* graphicsApi = Main::ShaderCaching::GetConfiguredGraphicsApi();
+        const bool tryDx12 = !graphicsApi || std::strcmp(graphicsApi, "Vulkan") != 0;
+        const bool tryVulkan = !graphicsApi || std::strcmp(graphicsApi, "DirectX 12") != 0;
+        const bool dx12 = tryDx12 && GFXInstallDX12ShadowCallsites();
+
+        vulkanShadowFixEnabled.store(tryVulkan);
+        const bool vulkan = tryVulkan && (gfxImports[0].slot || GFXInstallImportHooks(true));
+        if (!vulkan)
+            vulkanShadowFixEnabled.store(false);
         if (!dx12 && !vulkan)
             screenSpaceShadowFixEnabled.store(false);
-        if (!dx12)
+        if (tryDx12 && !dx12)
             Logger::Log("[WARNING] ScreenSpaceShadowFix: DX12 pipeline calls could not be validated or hooked.");
-        if (!vulkan)
+        if (tryVulkan && !vulkan)
             Logger::Log("[WARNING] ScreenSpaceShadowFix: Vulkan procedure lookup hook could not be installed.");
     }
 
     void ShutdownCrashDiagnostics()
     {
         SetFramerateLimit(0);
+        RemoveFrameUpdateHook();
         screenSpaceShadowFixEnabled.store(false);
+        vulkanShadowFixEnabled.store(false);
         GFXRemoveDX12ShadowCallsites();
         gfxDiagnosticsHooksEnabled.store(false);
         InterlockedExchange(&gfxWatchdogEnabled, 0);
@@ -2998,6 +3135,83 @@ namespace
         return nullptr;
     }
 
+    bool InstallFrameUpdateHook()
+    {
+        auto* image = reinterpret_cast<std::uint8_t*>(GetModuleHandleW(nullptr));
+        const IMAGE_NT_HEADERS64* nt = nullptr;
+        if (!HasValidImage(image, nt) || nt->FileHeader.TimeDateStamp != 0x65EEC92E ||
+            nt->OptionalHeader.SizeOfImage != 0x7397600)
+            return false;
+
+        auto* site = image + frameUpdateCallRva;
+        auto* word = site - 1;
+        constexpr std::uint8_t prologue[]{ 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0xE8, 0x49, 0x94, 0x5E, 0x00 };
+        auto* target = image + frameUpdateRva;
+        if (!IsInExecutableSection(image, nt, word, sizeof(frameUpdateCall)) ||
+            !IsInExecutableSection(image, nt, target, sizeof(prologue)) ||
+            std::memcmp(word, frameUpdateCall, sizeof(frameUpdateCall)) != 0 ||
+            std::memcmp(target, prologue, sizeof(prologue)) != 0 || DecodeBranch(site) != target)
+            return false;
+
+        auto* relay = AllocatePoolRelay(site);
+        if (!relay)
+            return false;
+
+        constexpr std::size_t relaySize = 14;
+        WritePoolAbsoluteJump(relay, reinterpret_cast<const void*>(&PaceFrameUpdate));
+        DWORD previous = 0;
+        if (!VirtualProtect(relay, relaySize, PAGE_EXECUTE_READ, &previous) ||
+            !FlushInstructionCache(GetCurrentProcess(), relay, relaySize) ||
+            !VirtualProtect(word, sizeof(LONG64), PAGE_EXECUTE_READWRITE, &previous))
+        {
+            VirtualFree(relay, 0, MEM_RELEASE);
+            return false;
+        }
+
+        LONG64 original = 0;
+        std::memcpy(&original, frameUpdateCall, sizeof(original));
+        auto replacement = original;
+        const auto delta = static_cast<std::int32_t>(reinterpret_cast<std::intptr_t>(relay) -
+            reinterpret_cast<std::intptr_t>(site + 5));
+        std::memcpy(reinterpret_cast<std::uint8_t*>(&replacement) + 2, &delta, sizeof(delta));
+        auto* patch = reinterpret_cast<volatile LONG64*>(word);
+        const bool written = InterlockedCompareExchange64(patch, replacement, original) == original;
+        const bool installed = written && FlushInstructionCache(GetCurrentProcess(), word, sizeof(original));
+        if (installed)
+            frameUpdateReplacement = replacement;
+        else if (written)
+        {
+            InterlockedCompareExchange64(patch, original, replacement);
+            FlushInstructionCache(GetCurrentProcess(), word, sizeof(original));
+        }
+        else
+            VirtualFree(relay, 0, MEM_RELEASE);
+
+        DWORD ignored = 0;
+        VirtualProtect(word, sizeof(original), previous, &ignored);
+        return installed;
+    }
+
+    void RemoveFrameUpdateHook()
+    {
+        if (!frameUpdateReplacement)
+            return;
+
+        auto* image = reinterpret_cast<std::uint8_t*>(GetModuleHandleW(nullptr));
+        auto* word = image + frameUpdateCallRva - 1;
+        DWORD previous = 0;
+        if (!VirtualProtect(word, sizeof(LONG64), PAGE_EXECUTE_READWRITE, &previous))
+            return;
+
+        LONG64 original = 0;
+        std::memcpy(&original, frameUpdateCall, sizeof(original));
+        InterlockedCompareExchange64(reinterpret_cast<volatile LONG64*>(word), original, frameUpdateReplacement);
+        FlushInstructionCache(GetCurrentProcess(), word, sizeof(original));
+        DWORD ignored = 0;
+        VirtualProtect(word, sizeof(original), previous, &ignored);
+        frameUpdateReplacement = 0;
+    }
+
     const std::uint8_t* ResolveABPoolGetter(const std::uint8_t* image,
         const IMAGE_NT_HEADERS64* nt, const PoolSignatureResult& caller)
     {
@@ -3425,18 +3639,20 @@ namespace
         if (!relay)
             return false;
 
-        std::uint8_t dispatch[]{
+        constexpr std::size_t dispatchSize = 17;
+        constexpr std::size_t jumpSize = 14;
+        std::uint8_t relayCode[dispatchSize + 2 * jumpSize]{
             0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,
             0xFF, 0xD0, 0x48, 0x85, 0xC0, 0x74, 0x0E
         };
         const auto callback = reinterpret_cast<std::uintptr_t>(&CreateWeaponArchetype);
-        std::memcpy(dispatch + 2, &callback, sizeof(callback));
-        std::memcpy(relay, dispatch, sizeof(dispatch));
-        WritePoolAbsoluteJump(relay + sizeof(dispatch), site + 5);
-        WritePoolAbsoluteJump(relay + sizeof(dispatch) + 14, next);
+        std::memcpy(relayCode + 2, &callback, sizeof(callback));
+        WritePoolAbsoluteJump(relayCode + dispatchSize, site + 5);
+        WritePoolAbsoluteJump(relayCode + dispatchSize + jumpSize, next);
+        std::memcpy(relay, relayCode, sizeof(relayCode));
 
         DWORD previous = 0;
-        constexpr std::size_t relaySize = sizeof(dispatch) + 28;
+        constexpr std::size_t relaySize = sizeof(relayCode);
         if (!VirtualProtect(relay, relaySize, PAGE_EXECUTE_READ, &previous) ||
             !FlushInstructionCache(GetCurrentProcess(), relay, relaySize) ||
             !VirtualProtect(word, sizeof(LONG64), PAGE_EXECUTE_READWRITE, &previous))

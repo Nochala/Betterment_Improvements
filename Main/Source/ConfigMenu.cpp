@@ -2,6 +2,7 @@
 #include "../../Headers/GameplayFixes.h"
 #include "../../Headers/Logger.h"
 #include "../Headers/Helpers/ModReload.h"
+#include "../Headers/Helpers/Language.h"
 #include "../Headers/NotifStats.h"
 #include "main.h"
 #include <algorithm>
@@ -19,6 +20,11 @@
 
 namespace
 {
+    const char* MenuText(const char* text)
+    {
+        return Main::Language::Translate(text, text);
+    }
+
     constexpr std::uint64_t drawRect = 0x405224591DF02025ULL;
     constexpr std::uint64_t setScriptGfxDrawOrder = 0xCFCC78391C8B3814ULL;
     constexpr std::uint64_t createVarString = 0xFA925AC00EB830B9ULL;
@@ -455,6 +461,7 @@ namespace
             { L"Ambience", L"DisableCombatMusic", L"false" },
             { L"Ambience", L"DisableWantedMusic", L"false" },
             { L"Diagnostics", L"CrashDiagnostics", L"false" },
+            { L"Diagnostics", L"CrashDiagnosticsGraphicsHooks", L"false" },
             { L"Weapons", L"DisableEmptyClipAutoReload", L"false" },
         };
         for (const auto& item : defaults)
@@ -563,8 +570,10 @@ namespace
                     if (separator == std::wstring::npos || separator == 0)
                         continue;
                     const std::wstring key = setting.substr(0, separator);
-                    if ((!Same(section.name, L"Visual") || DefaultSettingValue(section.name, key) != nullptr) &&
-                        !(Same(section.name, L"General") && (Same(key, L"Enabled") || Same(key, L"SettingsMenu"))))
+                    if (Same(section.name, L"General") &&
+                        (Same(key, L"Enabled") || Same(key, L"SettingsMenu") || Same(key, L"Language")))
+                        continue;
+                    if (!Same(section.name, L"Visual") || DefaultSettingValue(section.name, key) != nullptr)
                         section.entries.push_back(MakeEntry(key, setting.substr(separator + 1)));
                 }
             }
@@ -939,7 +948,7 @@ namespace
     std::string DisplayValue(const Entry& entry)
     {
         if (entry.type == ValueType::Boolean)
-            return Same(entry.value, L"true") ? "On" : "Off";
+            return Same(entry.value, L"true") ? MenuText("On") : MenuText("Off");
         return Abbreviate(entry.value, 17);
     }
 
@@ -951,11 +960,11 @@ namespace
                 return actionStatus;
             switch (selected)
             {
-            case 0: return "Adjust the menu position, size, and opacity.";
-            case 1: return "Configure general options and menu hotkeys.";
-            case 2: return "Browse the mod features and edit their INI settings.";
-            case 3: return "Save your changes to the INI and menu cache.";
-            case 4: return "Reload saved settings and supported fixes.";
+            case 0: return MenuText("Adjust the menu position, size, and opacity.");
+            case 1: return MenuText("Configure general options and menu hotkeys.");
+            case 2: return MenuText("Browse the mod features and edit their INI settings.");
+            case 3: return MenuText("Save your changes to the INI and menu cache.");
+            case 4: return MenuText("Reload saved settings and supported fixes.");
             default: return {};
             }
         }
@@ -963,14 +972,14 @@ namespace
         {
             switch (selected)
             {
-            case 0: return "Move the menu left or right.";
-            case 1: return "Move the menu up or down.";
-            case 2: return "Adjust the menu scale.";
-            case 3: return "Adjust the menu transparency.";
-            case fpsCounterRow: return "Show the FPS counter in the top-left corner.";
-            case menuAudioRow: return "Enable or disable native menu sounds.";
+            case 0: return MenuText("Move the menu left or right.");
+            case 1: return MenuText("Move the menu up or down.");
+            case 2: return MenuText("Adjust the menu scale.");
+            case 3: return MenuText("Adjust the menu transparency.");
+            case fpsCounterRow: return MenuText("Show the FPS counter in the top-left corner.");
+            case menuAudioRow: return MenuText("Enable or disable native menu sounds.");
             case menuDefaultsRow: return !actionStatus.empty() ? actionStatus :
-                "Restore the menu defaults.";
+                MenuText("Restore the menu defaults.");
             default: return {};
             }
         }
@@ -979,18 +988,19 @@ namespace
             if (selected < 0 || selected >= static_cast<int>(sections.size()))
                 return {};
             const auto& name = sections[selected].name;
-            if (Same(name, L"General")) return "General preferences, logging, and menu hotkeys.";
-            if (Same(name, L"Engine")) return "Engine limits, memory, streaming, and rendering fixes.";
-            if (Same(name, L"Visual")) return "Camera, lighting, and screen-effect settings.";
-            if (Same(name, L"Player")) return "Player movement and interaction settings.";
-            if (Same(name, L"Horse")) return "Horse behavior and riding options.";
-            if (Same(name, L"Gameplay")) return "Gameplay behavior, Honor, and bounty settings.";
-            if (Same(name, L"Weapons")) return "Weapon behavior and reticle settings.";
-            if (Same(name, L"Ambient") || Same(name, L"Ambience")) return "Ambient, combat, and wanted music options.";
-            if (Same(name, L"Startup")) return "Startup and loading-screen options.";
-            if (Same(name, L"Diagnostics")) return "Diagnostic options used to investigate problems.";
-            if (Same(name, L"Debug")) return "Debugging and troubleshooting settings.";
-            return "Open this category to configure its features.";
+            if (Same(name, L"General")) return MenuText("General preferences, logging, and menu hotkeys.");
+            if (Same(name, L"Engine")) return MenuText("Engine limits, memory, streaming, and rendering fixes.");
+            if (Same(name, L"Visual")) return MenuText("Camera, lighting, and screen-effect settings.");
+            if (Same(name, L"Player")) return MenuText("Player movement and interaction settings.");
+            if (Same(name, L"Horse")) return MenuText("Horse behavior and riding options.");
+            if (Same(name, L"Gameplay")) return MenuText("Gameplay behavior, Honor, and bounty settings.");
+            if (Same(name, L"Weapons")) return MenuText("Weapon behavior and reticle settings.");
+            if (Same(name, L"Ambient") || Same(name, L"Ambience")) return MenuText("Ambient, combat, and wanted music options.");
+            if (Same(name, L"Startup")) return Main::Language::Translate(
+                "Menu.Startup.Description", "Startup and loading-screen options.");
+            if (Same(name, L"Diagnostics")) return MenuText("Diagnostic options used to investigate problems.");
+            if (Same(name, L"Debug")) return MenuText("Debugging and troubleshooting settings.");
+            return MenuText("Open this category to configure its features.");
         }
         const Section* section = SelectedSection();
         if (!section)
@@ -998,7 +1008,7 @@ namespace
         const auto& options = section->entries;
         if (selected == static_cast<int>(options.size()))
             return !actionStatus.empty() ? actionStatus :
-                "Restore this category's defaults. Save from the main menu to keep them.";
+                MenuText("Restore this category's defaults. Save from the main menu to keep them.");
         if (selected < 0 || selected >= static_cast<int>(options.size()))
             return {};
         const auto& setting = options[selected];
@@ -1008,7 +1018,7 @@ namespace
             { L"ScriptHookV2CrashFix", "Disables ScriptHookRDR2 V2's broken INI features. This does nothing when AB's ScriptHook is installed." },
             { L"Logging", "Writes general mod activity to the log file." },
             { L"DebugLogging", "Adds detailed debug information to the log." },
-            { L"FramerateCap", "Limit the gameplay frame rate using Framerate Limit." },
+            { L"FramerateCap", "Limit the gameplay frame rate using Framerate Limit. Changes take effect immediately." },
             { L"FramerateLimit", "Set the target frames per second when Framerate Cap is enabled." },
             { L"Notification", "Shows a native notification when Betterment Improvements initializes and warns about errors." },
             { L"SettingsMenu", "Enables the Betterment Improvements in-game configuration menu." },
@@ -1058,9 +1068,9 @@ namespace
             { L"FixFullscreenTabOut", "Fixes fullscreen behavior when switching out of the game." },
             { L"MinimizeOnTabOut", "Minimizes the game when tabbing out." },
             { L"DisableCameraSmoothing", "Disables movement-based camera smoothing when looking around in third person." },
-            { L"DisableHeadBob", "Removes camera bobbing from movement." },
-            { L"ReduceCameraShake", "Reduces shake applied to the gameplay camera." },
-            { L"ReduceCameraSway", "Reduces swaying motion applied to the camera." },
+            { L"DisableHeadBob", "Suppresses camera bob from first-person locomotion and third-person running." },
+            { L"ReduceCameraShake", "Reduces gameplay camera shake, including visual recoil and explosions." },
+            { L"ReduceCameraSway", "Reduces first-person idle and aiming sway and third-person sway under fire." },
             { L"DisableFirstPersonAutoRun", "Disables automatic running in first-person view." },
             { L"QuickLootBodies", "Shortens looting interactions with bodies." },
             { L"QuickLootAnimals", "Shortens looting interactions with animals." },
@@ -1094,15 +1104,17 @@ namespace
             { L"DisableAmbientMusic", "Turns off ambient background music." },
             { L"DisableCombatMusic", "Turns off music that plays during combat." },
             { L"DisableWantedMusic", "Turns off music played during wanted situations." },
-            { L"CrashDiagnostics", "Enables extra diagnostic output for troubleshooting crashes." },
+            { L"CrashDiagnostics", "Records startup, exceptions, and possible hangs. Requires a restart." },
+            { L"CrashDiagnosticsGraphicsHooks", "Adds graphics hooks to crash diagnostics. Enable for graphics tracing only. Requires a restart." },
             { L"DumpNativeHashes", "Outputs native-hash data for debugging." }
         };
         for (const auto& item : help)
             if (Same(setting.key, item.key))
-                return item.description;
+                return Main::Language::Translate(
+                    ("Menu." + Narrow(setting.key) + ".Description").c_str(), item.description);
         return setting.type == ValueType::Text ?
-            "This option is displayed as text and cannot be edited here." :
-            "Changes apply immediately when supported. Save from the main menu to keep them.";
+            MenuText("This option is displayed as text and cannot be edited here.") :
+            MenuText("Changes apply immediately when supported. Save from the main menu to keep them.");
     }
 
     bool RequiresGameRestart(const Entry& entry)
@@ -1129,6 +1141,8 @@ namespace
                 const size_t split = description.rfind(' ', end);
                 if (split != std::string::npos && split > start)
                     end = split;
+                while ((static_cast<unsigned char>(description[end]) & 0xC0) == 0x80)
+                    --end;
             }
             lines.emplace_back(description.substr(start, end - start));
             start = end;
@@ -1179,9 +1193,10 @@ namespace
         const float listBottomY = firstY + static_cast<float>(shownRows) * rowStep +
             (page == Page::Root ? actionGap : 0.0f) + 0.018f;
         const auto& description = DescriptionLines(HoverDescription());
-        const bool saved = page == Page::Root && selected == 3 && actionStatus == "Settings saved.";
+        const bool saved = page == Page::Root && selected == 3 && actionStatus == MenuText("Settings saved.");
         const bool reloadSelected = page == Page::Root && selected == 4;
-        const bool reloadSuccess = reloadSelected && actionStatus == "Runtime settings reloaded from INI.";
+        const bool reloadSuccess = reloadSelected && actionStatus == Main::Language::Translate(
+            "Menu.ReloadSettings.Success", "Runtime settings reloaded from INI.");
         const bool restart = section && page != Page::IniSections &&
             selected >= 0 && selected < static_cast<int>(section->entries.size()) &&
             RequiresGameRestart(section->entries[selected]);
@@ -1205,11 +1220,12 @@ namespace
         NativeText("BETTERMENT IMPROVEMENTS", 0.084f, 0.119f, 30, 250, 241, 221, true);
         NativeText(Main::NotifStats::Version, 0.167f, 0.151f, 18, 223, 211, 192);
 
-        const std::string subtitle = page == Page::Root ? "MAIN MENU" :
-            page == Page::MenuSettings ? "MENU SETTINGS" :
-            page == Page::GeneralSettings ? "GENERAL SETTINGS" :
-            page == Page::IniSections ? "FEATURE SETTINGS" :
-            section ? Abbreviate(section->name, 26) : "FEATURE SETTINGS";
+        const std::string subtitle = page == Page::Root ? MenuText("MAIN MENU") :
+            page == Page::MenuSettings ? MenuText("MENU SETTINGS") :
+            page == Page::GeneralSettings ? MenuText("GENERAL SETTINGS") :
+            page == Page::IniSections ? MenuText("FEATURE SETTINGS") :
+            section ? Main::Language::Translate(("Menu." + Narrow(section->name)).c_str(),
+                Abbreviate(section->name, 26).c_str()) : MenuText("FEATURE SETTINGS");
         constexpr float categoryHeadingY = 0.1934f;
         NativeText(subtitle, labelX, categoryHeadingY, 19, 238, 226, 205, true);
         if (count > 0)
@@ -1217,7 +1233,7 @@ namespace
             const bool restoring = (page == Page::MenuSettings && selected == menuDefaultsRow) ||
                 ((page == Page::GeneralSettings || page == Page::IniEntries) && section &&
                     selected == static_cast<int>(section->entries.size()));
-            const std::string counter = restoring ? "DEFAULTS" : std::to_string(selected + 1) + " / " +
+            const std::string counter = restoring ? MenuText("DEFAULTS") : std::to_string(selected + 1) + " / " +
                 std::to_string(grouped ? section->entries.size() :
                     page == Page::GeneralSettings || page == Page::MenuSettings ? count - 1 : count);
             const float counterWidth = static_cast<float>(counter.size()) * 0.0036f;
@@ -1250,7 +1266,7 @@ namespace
         const int first = firstVisibleRow;
         const int last = (std::min)(count, first + visibleRows);
         if (!count)
-            NativeText("No configuration entries found", labelX, 0.254f, 18, 219, 208, 194);
+            NativeText(MenuText("No configuration entries found"), labelX, 0.254f, 18, 219, 208, 194);
 
         for (int index = first; index < last; ++index)
         {
@@ -1271,7 +1287,7 @@ namespace
 
             if (headingRow)
             {
-                NativeText(section->menuRows[index].heading, labelX + 0.005f, rowTextY, 19, 238, 226, 205);
+                NativeText(MenuText(section->menuRows[index].heading), labelX + 0.005f, rowTextY, 19, 238, 226, 205);
                 NativeRect(centreX, y + rowHeight - 0.001f, innerWidth - 0.012f, 0.001f, 206, 187, 158, 175);
                 continue;
             }
@@ -1324,7 +1340,13 @@ namespace
             else if (section)
                 label = SettingsLabel(section->entries[entryIndex].key);
 
-            const std::string rowLabel = Narrow(label);
+            const std::string englishLabel = Narrow(label);
+            std::string rowLabel = MenuText(englishLabel.c_str());
+            if (page == Page::IniSections)
+                rowLabel = Main::Language::Translate(("Menu." + englishLabel).c_str(), englishLabel.c_str());
+            else if (section && !resetRow && (page == Page::IniEntries || page == Page::GeneralSettings))
+                rowLabel = Main::Language::Translate(
+                    ("Menu." + Narrow(section->entries[entryIndex].key)).c_str(), englishLabel.c_str());
             const int labelSize = rowLabel.size() > 34 ? 18 : 20;
             NativeText(rowLabel, labelX, rowTextY, labelSize,
                 active ? 250 : reloadAction || resetRow ? 249 : 229,
@@ -1383,10 +1405,10 @@ namespace
                 saved || reloadSuccess ? 133 : 243, saved || reloadSuccess ? 207 : 232, saved || reloadSuccess ? 139 : 215);
         const float nextLineY = listBottomY + 0.014f + static_cast<float>(description.size()) * 0.023f;
         if (restartWarning)
-            NativeText(restartPending ? "Some Changes Require Restart" : "Requires Game Restart",
+            NativeText(restartPending ? MenuText("Some Changes Require Restart") : MenuText("Requires Game Restart"),
                 labelX, nextLineY, 19, 226, 64, 58);
         if (unsaved)
-            NativeText("UNSAVED CHANGES", labelX, listBottomY + unsavedY, 17, 226, 64, 58);
+            NativeText(MenuText("UNSAVED CHANGES"), labelX, listBottomY + unsavedY, 17, 226, 64, 58);
 
         if (count > visibleRows)
         {
@@ -1408,9 +1430,9 @@ namespace
         ScreenRect(0.158f, 0.103f, 0.280f, 0.116f, 0, 0, 0, 179);
         ScreenRect(0.019f, 0.103f, 0.001f, 0.116f, 66, 62, 56, 179);
         ScreenRect(0.297f, 0.103f, 0.001f, 0.116f, 66, 62, 56, 179);
-        ScreenText("SELECT ANY KEY", 0.033f, 0.061f, 0.27f, 239, 236, 226, true);
-        ScreenText(captureMode.load(std::memory_order_acquire) == 1 ? "Menu Key" : "Menu Modifier", 0.033f, 0.096f, 0.22f, 226, 220, 211);
-        ScreenText("Delete: None   Backspace: Cancel", 0.033f, 0.132f, 0.19f, 213, 207, 198);
+        ScreenText(MenuText("SELECT ANY KEY"), 0.033f, 0.061f, 0.27f, 239, 236, 226, true);
+        ScreenText(captureMode.load(std::memory_order_acquire) == 1 ? MenuText("Menu Key") : MenuText("Menu Modifier"), 0.033f, 0.096f, 0.22f, 226, 220, 211);
+        ScreenText(MenuText("Delete: None   Backspace: Cancel"), 0.033f, 0.132f, 0.19f, 213, 207, 198);
     }
 
     void StageEntryValue(Section& section, Entry& entry, const std::wstring& next);
@@ -1496,7 +1518,7 @@ namespace
             if (defaultValue)
                 StageEntryValue(*section, entry, defaultValue);
         }
-        actionStatus = "Category defaults selected. Save settings to keep them.";
+        actionStatus = MenuText("Category defaults selected. Save settings to keep them.");
     }
 
     void RestoreMenuDefaults()
@@ -1508,7 +1530,7 @@ namespace
         fpsCounterEnabled = false;
         menuAudioEnabled = true;
         RefreshMenuPreferencesDirty();
-        actionStatus = "Menu defaults selected. Save settings to keep them.";
+        actionStatus = MenuText("Menu defaults selected. Save settings to keep them.");
     }
 
     bool ChangeEntry(int direction)
@@ -1834,7 +1856,7 @@ namespace Main::ConfigMenu
                         actionStatus.clear();
                     }
                     else if (selected == 3)
-                        actionStatus = SaveAllSettings() ? "Settings saved." : "Unable to save some settings. Check log.";
+                        actionStatus = SaveAllSettings() ? MenuText("Settings saved.") : MenuText("Unable to save some settings. Check log.");
                     else
                     {
                         bool restartNeeded = false;
@@ -1844,8 +1866,10 @@ namespace Main::ConfigMenu
                             restartPendingFromDisk = restartNeeded;
                             ReloadSections();
                         }
-                        actionStatus = !reloaded ? "Reload failed. Check log." : restartNeeded ?
-                            "Runtime reloaded. Restart RDR2 for startup fixes." : "Runtime settings reloaded from INI.";
+                        actionStatus = !reloaded ? MenuText("Reload failed. Check log.") : restartNeeded ?
+                            Main::Language::Translate("Menu.ReloadSettings.RestartRequired",
+                                "Runtime reloaded. Restart RDR2 for startup fixes.") :
+                            Main::Language::Translate("Menu.ReloadSettings.Success", "Runtime settings reloaded from INI.");
                     }
                 }
                 else if (page == Page::IniSections && (actions & Select))

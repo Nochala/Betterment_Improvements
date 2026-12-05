@@ -1,4 +1,5 @@
 #include "../Headers/NotifStats.h"
+#include "../Headers/Helpers/Language.h"
 #include "../Headers/ConfigMenu.h"
 #include "../../Headers/Logger.h"
 #include "main.h"
@@ -104,12 +105,17 @@ namespace
         }
     }
 
+    const char* NotificationText(const char* text)
+    {
+        return Main::Language::Translate(text, text);
+    }
+
     std::string ShortcutText(bool settingsMenu, int menuKey, unsigned int modifier)
     {
         if (!settingsMenu || menuKey == 0)
             return {};
 
-        std::string text = "Press ";
+        std::string text;
         if (modifier & 0x10000U)
         {
             const unsigned int customKey = modifier & 0xFFU;
@@ -125,7 +131,15 @@ namespace
             if (modifier & 4U)
                 text += "Alt + ";
         }
-        return text + KeyName(menuKey) + " to configure settings";
+        text += KeyName(menuKey);
+        constexpr char token[] = "{key}";
+        std::string message = Main::Language::Translate("Notification.MenuShortcut", "Press {key} to configure settings");
+        const auto placeholder = message.find(token);
+        if (placeholder == std::string::npos)
+            message = "Press " + text + " to configure settings";
+        else
+            message.replace(placeholder, sizeof(token) - 1, text);
+        return message;
     }
 
     std::uint64_t InvokeWithoutArgs(std::uint64_t hash)
@@ -373,7 +387,8 @@ namespace Main::NotifStats
         if (restartPending && restartNoticePending.exchange(false, std::memory_order_acq_rel))
         {
             std::uint64_t handle = 0;
-            if (!ShowFeedMessage("Restart Required", "Restart RDR2 to apply the ScriptHook V2 settings.", true, handle) ||
+            if (!ShowFeedMessage(NotificationText("Restart Required"),
+                    NotificationText("Restart RDR2 to apply the ScriptHook V2 settings."), true, handle) ||
                 static_cast<std::uint32_t>(handle) == 0 || static_cast<std::uint32_t>(handle) == UINT32_MAX)
             {
                 restartNoticePending.store(true, std::memory_order_release);
@@ -390,7 +405,7 @@ namespace Main::NotifStats
         if (!initializedNotificationShown)
         {
             std::uint64_t handle = 0;
-            if (!ShowFeedMessage("Betterment Improvements", std::string("Initialized Successfully | ") + Version, false, handle, startupShortcut))
+            if (!ShowFeedMessage("Betterment Improvements", std::string(NotificationText("Initialized Successfully")) + " | " + Version, false, handle, startupShortcut))
             {
                 nextReadyCheck = now + std::chrono::seconds(1);
                 Logger::Log("[WARNING] Notification: could not create text; retrying.");
@@ -422,7 +437,7 @@ namespace Main::NotifStats
         }
 
         std::uint64_t handle = 0;
-        if (ShowFeedMessage("Betterment Improvements Warning", message, true, handle))
+        if (ShowFeedMessage(NotificationText("Betterment Improvements Warning"), message, true, handle))
         {
             {
                 std::lock_guard<std::mutex> lock(warningMutex);

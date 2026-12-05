@@ -1,6 +1,7 @@
 #include "SkipIntro.h"
 #include "../../Headers/Logger.h"
 #include <windows.h>
+#include <intrin.h>
 #include <string>
 #include <vector>
 #include <cstring>
@@ -13,299 +14,6 @@
 
 namespace
 {
-    const char defaultStartupMeta[] = R"GFMETA(<?xml version="1.0" encoding="UTF-8"?>
-<CDataFileMgr__ContentsOfDataFileXml>
- <disabledFiles />
- <includedXmlFiles itemType="CDataFileMgr__DataFileArray" />
- <includedDataFiles />
- <dataFiles itemType="CDataFileMgr__DataFile">
-  <Item>
-   <filename>platform:/data/cdimages/scaleform_platform_pc.rpf</filename>
-   <fileType>RPF_FILE</fileType>
-  </Item>
-  <Item>
-   <filename>platform:/data/ui/value_conversion.rpf</filename>
-   <fileType>RPF_FILE</fileType>
-  </Item>
-  <Item>
-   <filename>platform:/data/ui/widgets.rpf</filename>
-   <fileType>RPF_FILE</fileType>
-  </Item>
-  <Item>
-   <filename>platform:/textures/ui/ui_photo_stickers.rpf</filename>
-   <fileType>RPF_FILE</fileType>
-  </Item>
-  <Item>
-   <filename>platform:/textures/ui/ui_platform.rpf</filename>
-   <fileType>RPF_FILE</fileType>
-  </Item>
-  <Item>
-   <filename>platform:/data/ui/stylesCatalog</filename>
-   <fileType>aWeaponizeDisputants</fileType>
-  </Item>
-  <Item>
-   <filename>platform:/data/cdimages/scaleform_frontend.rpf</filename>
-   <fileType>RPF_FILE_PRE_INSTALL</fileType>
-  </Item>
-  <Item>
-   <filename>platform:/textures/ui/ui_startup_textures.rpf</filename>
-   <fileType>RPF_FILE</fileType>
-  </Item>
-  <Item>
-   <filename>platform:/data/ui/startup_data.rpf</filename>
-   <fileType>RPF_FILE</fileType>
-  </Item>
- </dataFiles>
- <contentChangeSets itemType="CDataFileMgr__ContentChangeSet" />
- <patchFiles />
-</CDataFileMgr__ContentsOfDataFileXml>
-)GFMETA";
-    const char ownedRegistration[] = R"GFENTRY(  <Item>
-   <filename>platform:/BettermentImprovements_data/legal_screen_patch.ymt</filename>
-   <fileType>STREAMING_FILE</fileType>
-   <registerAs>boot_flow/boot_launcher_flow</registerAs>
-   <overlay value="false"/>
-   <patchFile value="false"/>
-  </Item>
-)GFENTRY";
-    const char onlineFilterRegistration[] = R"GFONLINE(  <Item>
-   <filename>platform:/BettermentImprovements_data/remove_online_tab.ymt</filename>
-   <fileType>STREAMING_FILE</fileType>
-   <registerAs>landing_page/widgets/filter</registerAs>
-   <overlay value="false"/>
-   <patchFile value="false"/>
-  </Item>
-)GFONLINE";
-    const char onlineFilterYmt[] = "";
-    const char storyRegistration[] = R"GFSTORYREG(  <Item>
-   <filename>platform:/BettermentImprovements_data/straight_to_story_mode.ymt</filename>
-   <fileType>STREAMING_FILE</fileType>
-   <registerAs>landing_page/flow/landing_launcher_flow</registerAs>
-   <overlay value="false"/>
-   <patchFile value="false"/>
-  </Item>
-)GFSTORYREG";
-    const char storyModeYmt[] = R"GFSTORYYMT(<?xml version="1.0" encoding="UTF-8"?>
-<rage__fwuiFlowBlock>
- <ID>landing_flow</ID>
- <EntryPoints>
-  <Item><ID>default</ID><Target>input_context_switch.set_feedback_context.boot_flow_activity_sentinel.boot_flow_startup</Target></Item>
-  <Item><ID>bye</ID><Target>input_context_switch.set_feedback_context.boot_flow_activity_sentinel.boot_flow_startup</Target></Item>
-  <Item><ID>startup</ID><Target>input_context_switch.set_feedback_context.boot_flow_activity_sentinel.boot_flow_startup</Target></Item>
-  <Item><ID>sign_out</ID><Target>input_context_switch.set_feedback_context.boot_flow_activity_sentinel.boot_flow_sign_out</Target></Item>
-  <Item><ID>sp</ID><Target>input_context_switch.set_feedback_context.launch_sp</Target></Item>
-  <Item><ID>mp</ID><Target>input_context_switch.set_feedback_context.launch_sp</Target></Item>
-  <Item><ID>mp_direct</ID><Target>input_context_switch.set_feedback_context.launch_sp</Target></Item>
- </EntryPoints>
- <ExitPoints><Item><ID>exit</ID></Item></ExitPoints>
- <FlowRoot>
-  <ID>landing_activity_sentinel</ID>
-  <State type="rage__StateActivitySentinel"><ActivityID>landing_main</ActivityID></State>
-  <Children>
-   <Item>
-    <ID>input_context_switch</ID>
-    <State type="StateSetInputContext"><ContextType>LANDING_PAGE</ContextType></State>
-    <Children>
-     <Item>
-      <ID>set_feedback_context</ID>
-      <State type="StateSetFeedbackContext"><ContextType>LANDING_PAGE</ContextType></State>
-      <Children>
-       <Item>
-        <ID>boot_flow_activity_sentinel</ID>
-        <State type="rage__StateActivitySentinel"><ActivityID>boot_flow</ActivityID></State>
-        <Children>
-         <Item>
-          <ID>boot_flow_startup</ID>
-          <State type="rage__StateAppLauncher"><AppID>boot_flow</AppID><EntryPoint>default_entry</EntryPoint></State>
-          <LinkMap><Item key="exit"><Target>^.^.launch_sp</Target></Item></LinkMap>
-         </Item>
-         <Item>
-          <ID>boot_flow_sign_out</ID>
-          <State type="rage__StateAppLauncher"><AppID>boot_flow</AppID><EntryPoint>sign_out</EntryPoint></State>
-          <LinkMap><Item key="exit"><Target>^.^.launch_sp</Target></Item></LinkMap>
-         </Item>
-        </Children>
-       </Item>
-       <Item>
-        <ID>launch_sp</ID>
-        <State type="StateDispatchScriptEvent">
-         <Channel>LANDING_PAGE</Channel>
-         <Event><Type>UISCRIPTEVENTTYPE_ITEM_SELECTED</Type><HashParameter>LOAD_SP</HashParameter></Event>
-        </State>
-        <LinkMap><Item key="next"><Target>exit</Target><LinkInfo>LINK_TO_EXTERNAL</LinkInfo></Item></LinkMap>
-       </Item>
-      </Children>
-     </Item>
-    </Children>
-   </Item>
-  </Children>
- </FlowRoot>
-</rage__fwuiFlowBlock>
-)GFSTORYYMT";
-    const char legalScreenYmt[] = R"GFYMT(<?xml version="1.0" encoding="UTF-8"?>
-<rage__fwuiFlowBlock>
- <ID>boot_flow</ID>
- <EntryPoints>
-  <Item>
-   <ID>default_entry</ID>
-   <Target>wait_for_profile</Target>
-  </Item>
-  <Item>
-   <ID>sign_out</ID>
-   <Target>wait_for_profile</Target>
-  </Item>
- </EntryPoints>
- <ExitPoints>
-  <Item>
-   <ID>exit</ID>
-  </Item>
- </ExitPoints>
- <FlowRoot>
-  <ID>input_context_switch</ID>
-  <State type="StateSetInputContext">
-   <ContextType>BOOT_FLOW</ContextType>
-  </State>
-  <Children>
-   <Item>
-        <ID>wait_for_profile</ID>
-        <State type="StateWaitForProfileLoad" />
-        <LinkMap>
-         <Item key="next">
-          <Target>exit</Target>
-          <LinkInfo>LINK_TO_EXTERNAL</LinkInfo>
-         </Item>
-         <Item key="exit">
-          <Target>exit</Target>
-          <LinkInfo>LINK_TO_EXTERNAL</LinkInfo>
-         </Item>
-         <Item key="yes">
-          <Target>exit</Target>
-          <LinkInfo>LINK_TO_EXTERNAL</LinkInfo>
-         </Item>
-        </LinkMap>
-       </Item>
-  </Children>
- </FlowRoot>
-</rage__fwuiFlowBlock>)GFYMT";
-    const char legacyStartupMeta[] = R"GFLMETA(<?xml version="1.0" encoding="UTF-8"?>
-<CDataFileMgr__ContentsOfDataFileXml>
- <disabledFiles />
- <includedXmlFiles itemType="CDataFileMgr__DataFileArray" />
- <includedDataFiles />
- <dataFiles itemType="CDataFileMgr__DataFile">
-  <Item>
-   <filename>platform:/data/cdimages/scaleform_platform_pc.rpf</filename>
-   <fileType>RPF_FILE</fileType>
-  </Item>
-  <Item>
-   <filename>platform:/data/ui/value_conversion.rpf</filename>
-   <fileType>RPF_FILE</fileType>
-  </Item>
-  <Item>
-   <filename>platform:/data/ui/widgets.rpf</filename>
-   <fileType>RPF_FILE</fileType>
-  </Item>
-  <Item>
-   <filename>platform:/textures/ui/ui_photo_stickers.rpf</filename>
-   <fileType>RPF_FILE</fileType>
-  </Item>
-  <Item>
-   <filename>platform:/textures/ui/ui_platform.rpf</filename>
-   <fileType>RPF_FILE</fileType>
-  </Item>
-  <Item>
-   <filename>platform:/data/ui/stylesCatalog</filename>
-   <fileType>aWeaponizeDisputants</fileType>
-  </Item>
-  <Item>
-   <filename>platform:/data/cdimages/scaleform_frontend.rpf</filename>
-   <fileType>RPF_FILE_PRE_INSTALL</fileType>
-  </Item>
-  <Item>
-   <filename>platform:/textures/ui/ui_startup_textures.rpf</filename>
-   <fileType>RPF_FILE</fileType>
-  </Item>
-  <Item>
-   <filename>platform:/data/ui/startup_data.rpf</filename>
-   <fileType>RPF_FILE</fileType>
-  </Item>
-  <Item>
-   <filename>platform:/BettermentImprovements_data/boot_launcher_flow.ymt</filename>
-   <fileType>STREAMING_FILE</fileType>
-   <registerAs>boot_flow/boot_launcher_flow</registerAs>
-   <overlay value="false"/>
-   <patchFile value="false"/>
-  </Item>
- </dataFiles>
- <contentChangeSets itemType="CDataFileMgr__ContentChangeSet" />
- <patchFiles />
-</CDataFileMgr__ContentsOfDataFileXml>
-)GFLMETA";
-    const char legacyBootYmt[] = R"GFLBOOT(<?xml version="1.0" encoding="UTF-8"?>
-<rage__fwuiFlowBlock>
- <ID>boot_flow</ID>
- <EntryPoints>
-  <Item>
-   <ID>default_entry</ID>
-   <Target>wait_for_profile</Target>
-  </Item>
-  <Item>
-   <ID>sign_out</ID>
-   <Target>wait_for_profile</Target>
-  </Item>
- </EntryPoints>
- <ExitPoints>
-  <Item>
-   <ID>exit</ID>
-  </Item>
- </ExitPoints>
- <FlowRoot>
-  <ID>input_context_switch</ID>
-  <State type="StateSetInputContext">
-   <ContextType>BOOT_FLOW</ContextType>
-  </State>
-  <Children>
-   <Item>
-    <ID>wait_for_profile</ID>
-    <State type="StateWaitForProfileLoad" />
-    <LinkMap>
-     <Item key="next"><Target>exit</Target><LinkInfo>LINK_TO_EXTERNAL</LinkInfo></Item>
-     <Item key="exit"><Target>exit</Target><LinkInfo>LINK_TO_EXTERNAL</LinkInfo></Item>
-     <Item key="yes"><Target>exit</Target><LinkInfo>LINK_TO_EXTERNAL</LinkInfo></Item>
-    </LinkMap>
-   </Item>
-  </Children>
- </FlowRoot>
-</rage__fwuiFlowBlock>
-)GFLBOOT";
-
-    const char ownedFilename[] = "platform:/BettermentImprovements_data/legal_screen_patch.ymt";
-    const char legacyFilename[] = "platform:/BettermentImprovements_data/boot_launcher_flow.ymt";
-    const char storyFilename[] = "platform:/BettermentImprovements_data/straight_to_story_mode.ymt";
-    const char onlineFilterFilename[] = "platform:/BettermentImprovements_data/remove_online_tab.ymt";
-    const char flowRegistration[] = "<registerAs>boot_flow/boot_launcher_flow</registerAs>";
-    const char storyFlowRegistration[] = "<registerAs>landing_page/flow/landing_launcher_flow</registerAs>";
-    const char onlineFilterTarget[] = "<registerAs>landing_page/widgets/filter</registerAs>";
-
-    std::wstring GameRoot()
-    {
-        wchar_t path[MAX_PATH] = {};
-        const DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
-        if (length == 0 || length >= MAX_PATH)
-            return {};
-        std::wstring root(path, length);
-        const size_t separator = root.find_last_of(L"\\/");
-        if (separator == std::wstring::npos)
-            return {};
-        root.resize(separator + 1);
-        return root;
-    }
-
-    bool Exists(const std::wstring& path)
-    {
-        return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
-    }
-
     using BinkOpenWithOptionsFn = void* (*)(const char*, const void*, unsigned int);
     using BinkNextFrameFn = void (*)(void*);
     using BinkWaitFn = int (*)(void*);
@@ -603,9 +311,11 @@ namespace
         const ULONGLONG installTime = splashHookStartedAt.load();
         const ULONGLONG now = GetTickCount64();
         const bool withinStartup = installTime != 0 && now >= installTime && now - installTime <= 120000;
-        const bool knownSplash = hasMemoryHeader && sourceHeader.width == 1920 &&
-            ((sourceHeader.height == 1080 && sourceHeader.frames == 301) ||
-                (sourceHeader.height == 440 && sourceHeader.frames == 451));
+        const bool firstLogo = hasMemoryHeader && sourceHeader.frames == 301 &&
+            ((sourceHeader.width == 1920 && sourceHeader.height == 1080) ||
+                (sourceHeader.width == 3840 && sourceHeader.height == 2160));
+        const bool knownSplash = firstLogo || (hasMemoryHeader && sourceHeader.width == 1920 &&
+            sourceHeader.height == 440 && sourceHeader.frames == 451);
         if (handle != nullptr && withinStartup && knownSplash)
         {
             const unsigned int trackedIndex = trackedMovieCount.fetch_add(1, std::memory_order_relaxed);
@@ -619,8 +329,7 @@ namespace
                 tracked.lastFrameAt.store(0, std::memory_order_relaxed);
                 tracked.lastWaitResult.store(0, std::memory_order_relaxed);
                 tracked.targetFrame.store(splashSeekEnabled.load(std::memory_order_acquire) &&
-                    trackedIndex == 0 && sourceHeader.width == 1920 &&
-                    sourceHeader.height == 1080 && sourceHeader.frames == 301 ? sourceHeader.frames : 0,
+                    trackedIndex == 0 && firstLogo ? sourceHeader.frames : 0,
                     std::memory_order_relaxed);
                 tracked.seekAttempted.store(false, std::memory_order_relaxed);
                 tracked.handle.store(handle, std::memory_order_release);
@@ -871,445 +580,335 @@ namespace
             "[WARNING] SkipIntroSplashes: Bink hook cleanup incomplete; other hooks or page protection may have changed.");
     }
 
-    bool ReadFileContents(const std::wstring& path, std::string& contents)
+    constexpr std::uintptr_t flowTransitionRva = 0x2C82BB4;
+    constexpr std::uintptr_t flowBlockTableRva = 0x367EF90;
+    constexpr std::uintptr_t flowNodeTableRva = 0x367EF38;
+    constexpr std::uintptr_t flowLinkTableRva = 0x367EED8;
+    constexpr std::uint32_t bootFlow = 0xBAAB6434;
+    constexpr std::uint32_t landingFlow = 0x1DBAC0C2;
+    constexpr std::uint32_t parentNode = 0xB51A6A1A;
+    constexpr std::uint32_t waitForProfile = 0x6FC6317F;
+    constexpr std::uint32_t launchStory = 0xD9068D6E;
+    constexpr std::uint32_t exitPoint = 0x728E4B44;
+    constexpr std::uint32_t nextPoint = 0x4BCD2941;
+    constexpr std::uint32_t yesPoint = 0xEBD19C80;
+    constexpr std::uint32_t bootLaunchNode = 0x17037244;
+    constexpr std::uint32_t bootSignOutNode = 0x694E0360;
+    constexpr std::uint32_t legalDecisionNode = 0xC1048F76;
+    constexpr std::uint32_t profileSentinel = 0x57B1C5DA;
+    constexpr std::uint32_t inputContext = 0x5D25AB30;
+    constexpr std::uint32_t storyDispatchEvent = 0xE2BEA655;
+
+    struct FlowLink
     {
-        HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file == INVALID_HANDLE_VALUE)
-            return false;
-
-        LARGE_INTEGER size = {};
-        bool success = GetFileSizeEx(file, &size) != FALSE &&
-            size.QuadPart >= 0 && size.QuadPart <= 1024 * 1024;
-        if (success)
-        {
-            contents.resize(static_cast<size_t>(size.QuadPart));
-            DWORD read = 0;
-            success = contents.empty() || (ReadFile(file, contents.data(),
-                static_cast<DWORD>(contents.size()), &read, nullptr) != FALSE &&
-                read == contents.size());
-        }
-        CloseHandle(file);
-        return success;
-    }
-
-    bool AtomicWrite(const std::wstring& path, const std::string& contents)
-    {
-        const size_t slash = path.find_last_of(L"\\/");
-        if (slash == std::wstring::npos)
-            return false;
-
-        wchar_t temporary[MAX_PATH] = {};
-        if (!GetTempFileNameW(path.substr(0, slash).c_str(), L"BMI", 0, temporary))
-            return false;
-
-        HANDLE file = CreateFileW(temporary, GENERIC_WRITE, 0, nullptr,
-            TRUNCATE_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        bool success = file != INVALID_HANDLE_VALUE;
-        if (success)
-        {
-            DWORD written = 0;
-            success = (contents.empty() || (WriteFile(file, contents.data(),
-                static_cast<DWORD>(contents.size()), &written, nullptr) != FALSE &&
-                written == contents.size())) && FlushFileBuffers(file) != FALSE;
-            CloseHandle(file);
-        }
-        if (success)
-            success = MoveFileExW(temporary, path.c_str(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
-        if (!success)
-            DeleteFileW(temporary);
-        return success;
-    }
-
-    bool CreateOwnedDirectory(const std::wstring& directory)
-    {
-        if (CreateDirectoryW(directory.c_str(), nullptr))
-            return true;
-        return GetLastError() == ERROR_ALREADY_EXISTS &&
-            (GetFileAttributesW(directory.c_str()) & FILE_ATTRIBUTE_DIRECTORY) != 0;
-    }
-
-    bool IsExactFile(const std::wstring& path, const char* expected, size_t length)
-    {
-        std::string content;
-        return ReadFileContents(path, content) &&
-            content.size() == length && std::memcmp(content.data(), expected, length) == 0;
-    }
-
-    bool CompatibleMeta(const std::string& meta)
-    {
-        if (meta.size() >= 2 &&
-            static_cast<unsigned char>(meta[0]) == 0xFF &&
-            static_cast<unsigned char>(meta[1]) == 0xFE)
-            return false;
-        if (meta.find('\0') != std::string::npos)
-            return false;
-        return meta.find("<CDataFileMgr__ContentsOfDataFileXml>") != std::string::npos &&
-            meta.find("<dataFiles") != std::string::npos &&
-            meta.find("</dataFiles>") != std::string::npos &&
-            meta.find("</CDataFileMgr__ContentsOfDataFileXml>") != std::string::npos;
-    }
-
-    struct Registration
-    {
-        size_t start = std::string::npos;
-        size_t end = std::string::npos;
-        bool conflict = false;
-        bool legacy = false;
+        const void* table;
+        std::uint64_t reserved;
+        const char* target;
+        const std::uint32_t* path;
+        std::uint64_t pathCount;
+        std::uint32_t inlinePath[24];
+        std::uint32_t inlineCount;
+        std::uint32_t padding;
+        const void* context;
+        std::uint8_t flags[4];
+        std::uint32_t kind;
     };
+    static_assert(sizeof(FlowLink) == 0xA0 && offsetof(FlowLink, inlineCount) == 0x88 &&
+        offsetof(FlowLink, kind) == 0x9C);
 
-    Registration FindRegistration(const std::string& meta)
+    using FlowTransition = bool (*)(const unsigned char*, const unsigned char*, const FlowLink*);
+    std::atomic<FlowTransition> originalFlowTransition{ nullptr };
+    std::atomic<bool> patchLegalFlow{ false };
+    std::atomic<bool> patchStoryFlow{ false };
+    std::atomic<bool> flowStartupFinished{ false };
+    const unsigned char* flowImage = nullptr;
+
+    FlowLink legalToProfile;
+    FlowLink profileToExit;
+    FlowLink bootToStory;
+    std::atomic<bool> loggedLegalEntry{ false };
+    std::atomic<bool> loggedLegalExit{ false };
+    std::atomic<bool> loggedStory{ false };
+
+    template <typename T>
+    T FlowField(const unsigned char* object, std::size_t offset)
     {
-        Registration result;
-        const size_t dataStart = meta.find("<dataFiles");
-        const size_t dataEnd = meta.find("</dataFiles>", dataStart);
-        if (dataStart == std::string::npos || dataEnd == std::string::npos)
-        {
-            result.conflict = true;
-            return result;
-        }
-
-        size_t cursor = dataStart;
-        while ((cursor = meta.find("<Item>", cursor)) != std::string::npos && cursor < dataEnd)
-        {
-            const size_t end = meta.find("</Item>", cursor);
-            if (end == std::string::npos || end > dataEnd)
-            {
-                result.conflict = true;
-                return result;
-            }
-            const size_t after = end + sizeof("</Item>") - 1;
-            const std::string item = meta.substr(cursor, after - cursor);
-            const bool ours = item.find(ownedFilename) != std::string::npos;
-            const bool prior = item.find(legacyFilename) != std::string::npos;
-            const bool bootFlow = item.find(flowRegistration) != std::string::npos;
-            const bool anyBootFlow = item.find("boot_flow/boot_launcher_flow") != std::string::npos;
-            if (ours || prior || anyBootFlow)
-            {
-                if (!bootFlow || (!ours && !prior) || result.start != std::string::npos)
-                {
-                    result.conflict = true;
-                    return result;
-                }
-                result.start = cursor;
-                result.end = after;
-                result.legacy = prior;
-            }
-            cursor = after;
-        }
-        return result;
+        T value;
+        std::memcpy(&value, object + offset, sizeof(value));
+        return value;
     }
 
-    bool RemoveExactOwnedFile(const std::wstring& path, const char* bytes, size_t length)
+    bool HasFlowTable(const unsigned char* object, std::size_t size, std::uintptr_t tableRva)
     {
-        if (!Exists(path))
-            return true;
-        if (!IsExactFile(path, bytes, length))
+        return ReadableRegion(object, size) && FlowField<const void*>(object, 0) == flowImage + tableRva;
+    }
+
+    template <std::size_t Count>
+    void InitializeFlowLink(FlowLink& link, const char* target, const std::uint32_t (&path)[Count],
+        std::uint32_t kind)
+    {
+        link.table = flowImage + flowLinkTableRva;
+        link.target = target;
+        link.path = link.inlinePath;
+        link.pathCount = link.inlineCount = static_cast<std::uint32_t>(Count);
+        std::copy_n(path, Count, link.inlinePath);
+        link.kind = kind;
+    }
+
+    bool FlowTargetEquals(const FlowLink* link, const char* expected)
+    {
+        const auto size = std::strlen(expected) + 1;
+        return ReadableRegion(link->target, size) && std::memcmp(link->target, expected, size) == 0;
+    }
+
+    const unsigned char* FindFlowChild(const unsigned char* node, std::uint32_t id)
+    {
+        const auto count = FlowField<std::uint16_t>(node, 0x20);
+        const auto children = FlowField<const unsigned char* const*>(node, 0x18);
+        if (count == 0 || count > 64 || !ReadableRegion(children, count * sizeof(*children)))
+            return nullptr;
+        for (std::uint16_t index = 0; index < count; ++index)
+        {
+            const auto child = children[index];
+            if (HasFlowTable(child, 0x58, flowNodeTableRva) &&
+                FlowField<const void*>(child, 0x10) == node && FlowField<std::uint32_t>(child, 0x28) == id)
+                return child;
+        }
+        return nullptr;
+    }
+
+    bool HasStoryTarget(const unsigned char* source)
+    {
+        auto node = FlowField<const unsigned char*>(source, 0x10);
+        if (!HasFlowTable(node, 0x58, flowNodeTableRva) || FlowField<std::uint32_t>(node, 0x28) != inputContext)
             return false;
-        return DeleteFileW(path.c_str()) != FALSE;
-    }
-
-    Registration FindStoryRegistration(const std::string& meta)
-    {
-        Registration result;
-        const size_t dataStart = meta.find("<dataFiles");
-        const size_t dataEnd = meta.find("</dataFiles>", dataStart);
-        if (dataStart == std::string::npos || dataEnd == std::string::npos)
-        {
-            result.conflict = true;
-            return result;
-        }
-
-        size_t cursor = dataStart;
-        while ((cursor = meta.find("<Item>", cursor)) != std::string::npos && cursor < dataEnd)
-        {
-            const size_t end = meta.find("</Item>", cursor);
-            if (end == std::string::npos || end > dataEnd)
-            {
-                result.conflict = true;
-                return result;
-            }
-            const size_t after = end + sizeof("</Item>") - 1;
-            const std::string item = meta.substr(cursor, after - cursor);
-            const bool ours = item.find(storyFilename) != std::string::npos;
-            const bool target = item.find(storyFlowRegistration) != std::string::npos;
-            const bool anyTarget = item.find("landing_page/flow/landing_launcher_flow") != std::string::npos;
-            if (ours || anyTarget)
-            {
-                if (!ours || !target || result.start != std::string::npos)
-                {
-                    result.conflict = true;
-                    return result;
-                }
-                result.start = cursor;
-                result.end = after;
-            }
-            cursor = after;
-        }
-        return result;
-    }
-
-    Registration FindOnlineFilterRegistration(const std::string& meta)
-    {
-        Registration result;
-        const size_t dataStart = meta.find("<dataFiles");
-        const size_t dataEnd = meta.find("</dataFiles>", dataStart);
-        if (dataStart == std::string::npos || dataEnd == std::string::npos)
-        {
-            result.conflict = true;
-            return result;
-        }
-        size_t cursor = dataStart;
-        while ((cursor = meta.find("<Item>", cursor)) != std::string::npos && cursor < dataEnd)
-        {
-            const size_t end = meta.find("</Item>", cursor);
-            if (end == std::string::npos || end > dataEnd)
-            {
-                result.conflict = true;
-                return result;
-            }
-            const size_t after = end + sizeof("</Item>") - 1;
-            const std::string item = meta.substr(cursor, after - cursor);
-            const bool ours = item.find(onlineFilterFilename) != std::string::npos;
-            const bool target = item.find(onlineFilterTarget) != std::string::npos;
-            if (ours)
-            {
-                if (!ours || !target || result.start != std::string::npos)
-                {
-                    result.conflict = true;
-                    return result;
-                }
-                result.start = cursor;
-                result.end = after;
-            }
-            cursor = after;
-        }
-        return result;
-    }
-
-    bool IsExactRegistration(const std::string& meta, const Registration& registration,
-        const char* expected, size_t size)
-    {
-        if (registration.start == std::string::npos)
-            return true;
-        const std::string reference(expected, size);
-        const size_t start = reference.find("<Item>");
-        const size_t finish = reference.find("</Item>", start);
-        if (start == std::string::npos || finish == std::string::npos)
+        for (std::size_t index = 1; index < bootToStory.pathCount && node; ++index)
+            node = FindFlowChild(node, bootToStory.inlinePath[index]);
+        if (!node)
             return false;
-        const size_t length = finish + sizeof("</Item>") - 1 - start;
-        return meta.compare(registration.start, registration.end - registration.start,
-            reference, start, length) == 0;
+        const auto state = FlowField<const unsigned char*>(node, 0x50);
+        return HasFlowTable(state, 0x30, 0x3330778) &&
+            FlowField<std::uint32_t>(state, 0x2C) == storyDispatchEvent;
     }
 
-    void RemoveRegistration(std::string& meta, const Registration& registration)
+    bool HasProfileTarget(const unsigned char* source)
     {
-        if (registration.start == std::string::npos)
-            return;
-        size_t after = registration.end;
-        if (after < meta.size() && meta[after] == '\r')
-            ++after;
-        if (after < meta.size() && meta[after] == '\n')
-            ++after;
-        size_t begin = registration.start;
-        const size_t lastLine = meta.rfind('\n', begin);
-        const size_t lineStart = lastLine == std::string::npos ? 0 : lastLine + 1;
-        if (meta.find_first_not_of(" \t", lineStart) == begin)
-            begin = lineStart;
-        meta.erase(begin, after - begin);
+        auto node = source;
+        for (unsigned int depth = 0; depth < 3; ++depth)
+        {
+            node = FlowField<const unsigned char*>(node, 0x10);
+            if (!HasFlowTable(node, 0x58, flowNodeTableRva))
+                return false;
+        }
+        node = FindFlowChild(node, profileSentinel);
+        return node && FindFlowChild(node, waitForProfile);
     }
 
-    void InsertRegistration(std::string& meta, const char* registration)
+    bool HasFlowExit(const unsigned char* block)
     {
-        size_t insertion = meta.find("</dataFiles>");
-        const size_t lastLine = meta.rfind('\n', insertion);
-        const size_t lineStart = lastLine == std::string::npos ? 0 : lastLine + 1;
-        if (meta.find_first_not_of(" \t", lineStart) == insertion)
-            insertion = lineStart;
-        meta.insert(insertion, registration);
+        const auto count = FlowField<std::uint16_t>(block, 0x78);
+        const auto exits = FlowField<const unsigned char*>(block, 0x70);
+        if (count == 0 || count > 16 || !ReadableRegion(exits, count * 0x20))
+            return false;
+        for (std::uint16_t index = 0; index < count; ++index)
+        {
+            if (FlowField<std::uint32_t>(exits + index * 0x20, 0x10) == exitPoint)
+                return true;
+        }
+        return false;
     }
 
-    void ApplyStartupFilePatches(bool skipLegal, bool straightToStoryMode)
+    bool StartupTransitionHook(const unsigned char* block, const unsigned char* source, const FlowLink* link)
     {
-        const std::wstring root = GameRoot();
-        if (root.empty())
-        {
-            Logger::Log("[ERROR] Startup: could not resolve the game directory.");
-            return;
-        }
+        const auto original = originalFlowTransition.load(std::memory_order_acquire);
+        if (flowStartupFinished.load(std::memory_order_acquire) ||
+            !HasFlowTable(block, 0x80, flowBlockTableRva) || !HasFlowTable(source, 0x58, flowNodeTableRva) ||
+            !HasFlowTable(reinterpret_cast<const unsigned char*>(link), sizeof(*link), flowLinkTableRva) ||
+            link->kind != 0)
+            return original(block, source, link);
 
-        const std::wstring directory = root + L"x64\\BettermentImprovements_data";
-        const std::wstring metaPath = root + L"x64\\data\\startup.meta";
-        const std::wstring legalPath = directory + L"\\legal_screen_patch.ymt";
-        const std::wstring storyPath = directory + L"\\straight_to_story_mode.ymt";
-        const std::wstring onlineFilterPath = directory + L"\\remove_online_tab.ymt";
-        const std::wstring legacyPath = directory + L"\\boot_launcher_flow.ymt";
-        const std::wstring createdMarker = directory + L"\\startup_meta_created.flag";
-
-        const bool metaExists = Exists(metaPath);
-        std::string original;
-        if (metaExists && (!ReadFileContents(metaPath, original) || !CompatibleMeta(original)))
+        const auto flow = FlowField<std::uint32_t>(block, 0x18);
+        const auto node = FlowField<std::uint32_t>(source, 0x28);
+        const FlowLink* replacement = nullptr;
+        std::atomic<bool>* logged = nullptr;
+        const char* message = nullptr;
+        if (flow == bootFlow && patchLegalFlow.load(std::memory_order_relaxed))
         {
-            Logger::Log("[ERROR] Startup: startup.meta is unreadable or incompatible; no files changed.");
-            return;
-        }
-
-        const bool legacyMeta = metaExists && original == std::string(legacyStartupMeta, sizeof(legacyStartupMeta) - 1);
-        const std::string baseline = (legacyMeta || !metaExists) ?
-            std::string(defaultStartupMeta, sizeof(defaultStartupMeta) - 1) : original;
-        const Registration legal = FindRegistration(baseline);
-        const Registration story = FindStoryRegistration(baseline);
-        const Registration online = FindOnlineFilterRegistration(baseline);
-        if (legal.conflict || story.conflict || online.conflict)
-        {
-            Logger::Log("[WARNING] Startup: conflicting boot or landing registration; no files changed.");
-            return;
-        }
-        if ((!legal.legacy && !IsExactRegistration(baseline, legal, ownedRegistration, sizeof(ownedRegistration) - 1)) ||
-            !IsExactRegistration(baseline, story, storyRegistration, sizeof(storyRegistration) - 1) ||
-            !IsExactRegistration(baseline, online, onlineFilterRegistration, sizeof(onlineFilterRegistration) - 1))
-        {
-            Logger::Log("[WARNING] Startup: mod-owned registration changed; no files changed.");
-            return;
-        }
-        if ((skipLegal && Exists(legalPath) && !IsExactFile(legalPath, legalScreenYmt, sizeof(legalScreenYmt) - 1)) ||
-            (straightToStoryMode && Exists(storyPath) && !IsExactFile(storyPath, storyModeYmt, sizeof(storyModeYmt) - 1)) ||
-            ((legacyMeta || legal.legacy) && Exists(legacyPath) && !IsExactFile(legacyPath, legacyBootYmt, sizeof(legacyBootYmt) - 1)))
-        {
-            Logger::Log("[WARNING] Startup: YMT differs from expected version; no files changed.");
-            return;
-        }
-
-        std::string updated = baseline;
-        if (legal.start != std::string::npos && (legal.legacy || !skipLegal))
-        {
-            RemoveRegistration(updated, legal);
-        }
-        if (!straightToStoryMode && story.start != std::string::npos)
-        {
-            const Registration current = FindStoryRegistration(updated);
-            RemoveRegistration(updated, current);
-        }
-        if (online.start != std::string::npos)
-            RemoveRegistration(updated, FindOnlineFilterRegistration(updated));
-        if (skipLegal && (legal.start == std::string::npos || legal.legacy))
-            InsertRegistration(updated, ownedRegistration);
-        if (straightToStoryMode && story.start == std::string::npos)
-            InsertRegistration(updated, storyRegistration);
-
-        const bool onlineChanged = online.start != std::string::npos ||
-            IsExactFile(onlineFilterPath, onlineFilterYmt, sizeof(onlineFilterYmt) - 1);
-        const bool legalNew = skipLegal && !Exists(legalPath);
-        const bool storyNew = straightToStoryMode && !Exists(storyPath);
-        const bool markerPresent = IsExactFile(createdMarker, "BettermentImprovements\n", sizeof("BettermentImprovements\n") - 1);
-        const std::string defaultMeta(defaultStartupMeta, sizeof(defaultStartupMeta) - 1);
-        std::string previousInstallerMeta = defaultMeta;
-        const size_t closingTag = previousInstallerMeta.find(" </dataFiles>");
-        if (closingTag != std::string::npos)
-            previousInstallerMeta.erase(closingTag, 1);
-        const bool removeMeta = metaExists && !skipLegal && !straightToStoryMode &&
-            (markerPresent || legacyMeta) &&
-            (updated == defaultMeta || updated == previousInstallerMeta);
-        const bool metadataChanged = (metaExists && (original != updated || removeMeta)) ||
-            (!metaExists && (skipLegal || straightToStoryMode));
-        const bool legalChanged = legalNew || (skipLegal != (legal.start != std::string::npos && !legal.legacy)) ||
-            legacyMeta || legal.legacy;
-        const bool storyChanged = storyNew || (straightToStoryMode != (story.start != std::string::npos));
-        const bool needsDirectory = legalNew || storyNew || (!metaExists && (skipLegal || straightToStoryMode));
-        if (!metaExists && (skipLegal || straightToStoryMode) && Exists(createdMarker) && !markerPresent)
-        {
-            Logger::Log("[WARNING] Startup: unknown metadata ownership marker; no files changed.");
-            return;
-        }
-
-        if (needsDirectory && !CreateOwnedDirectory(directory))
-        {
-            Logger::Log("[ERROR] Startup: could not create the mod-owned data directory.");
-            return;
-        }
-        if (legalNew && !AtomicWrite(legalPath, std::string(legalScreenYmt, sizeof(legalScreenYmt) - 1)))
-        {
-            Logger::Log("[ERROR] SkipLegal: could not install legal-screen YMT.");
-            return;
-        }
-        if (storyNew && !AtomicWrite(storyPath, std::string(storyModeYmt, sizeof(storyModeYmt) - 1)))
-        {
-            Logger::Log("[ERROR] StraightToStoryMode: could not install Story Mode flow YMT.");
-            if (legalNew)
-                RemoveExactOwnedFile(legalPath, legalScreenYmt, sizeof(legalScreenYmt) - 1);
-            return;
-        }
-        if (metadataChanged && metaExists && !Exists(metaPath + L".BettermentImprovements.bak") &&
-            !CopyFileW(metaPath.c_str(), (metaPath + L".BettermentImprovements.bak").c_str(), TRUE))
-        {
-            Logger::Log("[ERROR] Startup: could not back up startup.meta; installation cancelled.");
-            if (storyNew)
-                RemoveExactOwnedFile(storyPath, storyModeYmt, sizeof(storyModeYmt) - 1);
-            if (legalNew)
-                RemoveExactOwnedFile(legalPath, legalScreenYmt, sizeof(legalScreenYmt) - 1);
-            return;
-        }
-
-        bool markerNew = false;
-        if (!metaExists && (skipLegal || straightToStoryMode) && !markerPresent)
-        {
-            if (!CreateOwnedDirectory(directory) ||
-                !AtomicWrite(createdMarker, "BettermentImprovements\n"))
+            if (node == legalDecisionNode &&
+                (FlowTargetEquals(link, "^.^.legal_screen_activity_sentinel.legal_screen") ||
+                    FlowTargetEquals(link, "^.^.legal_screen_activity_sentinel.stinger")) &&
+                HasProfileTarget(source))
             {
-                Logger::Log("[ERROR] Startup: could not record metadata ownership; installation cancelled.");
-                if (storyNew)
-                    RemoveExactOwnedFile(storyPath, storyModeYmt, sizeof(storyModeYmt) - 1);
-                if (legalNew)
-                    RemoveExactOwnedFile(legalPath, legalScreenYmt, sizeof(legalScreenYmt) - 1);
-                return;
+                replacement = &legalToProfile;
+                logged = &loggedLegalEntry;
+                message = "SkipLegal: redirected stock legal flow to profile loading.";
             }
-            markerNew = true;
-        }
-        if (metadataChanged)
-        {
-            const bool success = removeMeta ? DeleteFileW(metaPath.c_str()) != FALSE :
-                AtomicWrite(metaPath, updated);
-            if (!success)
+            else if (node == waitForProfile && loggedLegalEntry.load(std::memory_order_relaxed) && HasFlowExit(block) &&
+                (FlowTargetEquals(link, "^.exit_wait_for_hdr_apply") ||
+                    FlowTargetEquals(link, "^.language_screen_wrapper_without_profile")))
             {
-                Logger::Log("[ERROR] Startup: could not update startup.meta; changes cancelled.");
-                if (markerNew)
-                    RemoveExactOwnedFile(createdMarker, "BettermentImprovements\n", sizeof("BettermentImprovements\n") - 1);
-                if (storyNew)
-                    RemoveExactOwnedFile(storyPath, storyModeYmt, sizeof(storyModeYmt) - 1);
-                if (legalNew)
-                    RemoveExactOwnedFile(legalPath, legalScreenYmt, sizeof(legalScreenYmt) - 1);
-                return;
+                replacement = &profileToExit;
+                logged = &loggedLegalExit;
+                message = "SkipLegal: profile loading completed and boot flow exited.";
             }
         }
-        if (!RemoveExactOwnedFile(onlineFilterPath, onlineFilterYmt, sizeof(onlineFilterYmt) - 1))
-            Logger::Log("[WARNING] Startup: unknown or locked landing filter left untouched.");
-        if (!skipLegal && !RemoveExactOwnedFile(legalPath, legalScreenYmt, sizeof(legalScreenYmt) - 1))
-            Logger::Log("[WARNING] SkipLegal: custom or locked YMT left untouched.");
-        if (!straightToStoryMode && !RemoveExactOwnedFile(storyPath, storyModeYmt, sizeof(storyModeYmt) - 1))
-            Logger::Log("[WARNING] StraightToStoryMode: custom or locked YMT left untouched.");
-        if (legacyMeta || legal.legacy)
+        else if (flow == landingFlow && patchStoryFlow.load(std::memory_order_relaxed) &&
+            (node == bootLaunchNode || node == bootSignOutNode) &&
+            FlowTargetEquals(link, "^.can_access_sp_check") && HasStoryTarget(source))
         {
-            if (!RemoveExactOwnedFile(legacyPath, legacyBootYmt, sizeof(legacyBootYmt) - 1))
-                Logger::Log("[WARNING] SkipLegal: unknown or locked old YMT left untouched.");
+            replacement = &bootToStory;
+            logged = &loggedStory;
+            message = "StraightToStoryMode: redirected boot completion to the stock LOAD_SP action.";
         }
-        if ((removeMeta || (!metaExists && !skipLegal && !straightToStoryMode)) && !Exists(metaPath))
-            RemoveExactOwnedFile(createdMarker, "BettermentImprovements\n", sizeof("BettermentImprovements\n") - 1);
+
+        if (!replacement)
+            return original(block, source, link);
+        const bool result = original(block, source, replacement);
+        if (result && !logged->exchange(true, std::memory_order_relaxed))
+            Logger::Debug(message);
+        return result;
+    }
+
+    unsigned char* AllocateFlowRelay(const unsigned char* entry)
+    {
+        SYSTEM_INFO info = {};
+        GetSystemInfo(&info);
+        const auto granularity = info.dwAllocationGranularity;
+        const auto base = reinterpret_cast<std::uintptr_t>(entry) & ~(static_cast<std::uintptr_t>(granularity) - 1);
+        constexpr std::uintptr_t range = 0x7FFF0000;
+        for (std::uintptr_t distance = granularity; distance < range; distance += granularity)
+        {
+            if (auto memory = VirtualAlloc(reinterpret_cast<void*>(base + distance), 64,
+                MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))
+                return static_cast<unsigned char*>(memory);
+            if (base > distance)
+            {
+                if (auto memory = VirtualAlloc(reinterpret_cast<void*>(base - distance), 64,
+                    MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))
+                    return static_cast<unsigned char*>(memory);
+            }
+        }
+        return nullptr;
+    }
+
+    void WriteFlowJump(unsigned char* destination, std::uintptr_t target)
+    {
+        const unsigned char instruction[] = { 0xFF, 0x25, 0, 0, 0, 0 };
+        std::memcpy(destination, instruction, sizeof(instruction));
+        std::memcpy(destination + sizeof(instruction), &target, sizeof(target));
+    }
+
+    bool InstallFlowHook(unsigned char* entry)
+    {
+        constexpr unsigned char expected[] = {
+            0x83, 0xC4, 0x28, 0xC3, 0x48, 0x89, 0x5C, 0x24,
+            0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x56, 0x57
+        };
+        auto* aligned = entry - 4;
+        if (std::memcmp(aligned, expected, sizeof(expected)) != 0)
+            return false;
+        auto* relay = AllocateFlowRelay(entry);
+        if (!relay)
+            return false;
+
+        WriteFlowJump(relay, reinterpret_cast<std::uintptr_t>(&StartupTransitionHook));
+        auto* trampoline = relay + 16;
+        std::memcpy(trampoline, entry, 5);
+        WriteFlowJump(trampoline + 5, reinterpret_cast<std::uintptr_t>(entry + 5));
+
+        DWORD protection = 0;
+        if (!VirtualProtect(relay, 64, PAGE_EXECUTE_READ, &protection))
+        {
+            VirtualFree(relay, 0, MEM_RELEASE);
+            return false;
+        }
+        FlushInstructionCache(GetCurrentProcess(), relay, 64);
+        const auto displacement = static_cast<std::int32_t>(
+            reinterpret_cast<std::intptr_t>(relay) - reinterpret_cast<std::intptr_t>(entry + 5));
+        alignas(16) long long replacement[2] = {};
+        alignas(16) long long compare[2] = {};
+        std::memcpy(compare, expected, sizeof(compare));
+        std::memcpy(replacement, expected, sizeof(replacement));
+        auto* bytes = reinterpret_cast<unsigned char*>(replacement);
+        bytes[4] = 0xE9;
+        std::memcpy(bytes + 5, &displacement, sizeof(displacement));
+
+        if (!VirtualProtect(aligned, 16, PAGE_EXECUTE_READWRITE, &protection))
+        {
+            VirtualFree(relay, 0, MEM_RELEASE);
+            return false;
+        }
+        originalFlowTransition.store(reinterpret_cast<FlowTransition>(trampoline), std::memory_order_release);
+        const bool installed = _InterlockedCompareExchange128(reinterpret_cast<volatile long long*>(aligned),
+            replacement[1], replacement[0], compare) != 0;
+        if (installed)
+            FlushInstructionCache(GetCurrentProcess(), aligned, 16);
+        DWORD previous = 0;
+        if (!VirtualProtect(aligned, 16, protection, &previous))
+            Logger::Log("[WARNING] Startup: could not restore flow resolver page protection.");
+        if (!installed)
+        {
+            originalFlowTransition.store(nullptr, std::memory_order_release);
+            VirtualFree(relay, 0, MEM_RELEASE);
+        }
+        return installed;
+    }
+
+    DWORD WINAPI InstallStartupFlowWorker(void* parameter)
+    {
+        auto* entry = static_cast<unsigned char*>(parameter);
+        constexpr unsigned char prefix[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C };
+        constexpr unsigned char packed[] = { 0x2E, 0x3E, 0x92, 0xD1, 0x92, 0x10, 0xE2, 0x8C };
+        const ULONGLONG start = GetTickCount64();
+        while (!flowStartupFinished.load(std::memory_order_acquire) && GetTickCount64() - start < 120000)
+        {
+            if (ReadableRegion(entry - 4, 16) && std::memcmp(entry, prefix, sizeof(prefix)) == 0)
+            {
+                Logger::Log(InstallFlowHook(entry) ? "[SUCCESS] Startup: runtime flow hook installed." :
+                    "[WARNING] Startup: runtime flow hook installation failed.");
+                return 0;
+            }
+            if (ReadableRegion(entry, sizeof(packed)) && std::memcmp(entry, packed, sizeof(packed)) != 0)
+                break;
+            Sleep(2);
+        }
+        Logger::Log("[WARNING] Startup: runtime flow resolver did not become available.");
+        return 0;
+    }
+
+    void InitializeStartupFlow(bool skipLegal, bool straightToStoryMode)
+    {
         if (!skipLegal && !straightToStoryMode)
-            RemoveDirectoryW(directory.c_str());
+            return;
+        auto* image = reinterpret_cast<unsigned char*>(GetModuleHandleW(nullptr));
+        if (!ReadableRegion(image, sizeof(IMAGE_DOS_HEADER)))
+            return;
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 4096)
+            return;
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(image + dos->e_lfanew);
+        if (!ReadableRegion(nt, sizeof(*nt)) || nt->Signature != IMAGE_NT_SIGNATURE ||
+            nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 || nt->FileHeader.TimeDateStamp != 0x65EEC92E ||
+            nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC || nt->OptionalHeader.SizeOfImage != 0x7397600)
+        {
+            Logger::Log("[WARNING] Startup: unsupported game image for runtime flow patches.");
+            return;
+        }
 
-        Logger::Log(skipLegal ?
-            (legalChanged ? "[SUCCESS] SkipLegal: startup flow installed and active." :
-                "[INFO] SkipLegal: startup flow already installed.") :
-            (legalChanged ? "[SUCCESS] SkipLegal: startup flow removed; original legal screens restored." :
-                "[INFO] SkipLegal: disabled; original legal screens unchanged."));
-        Logger::Log(straightToStoryMode ?
-            (storyChanged ? "[SUCCESS] StraightToStoryMode: startup flow installed." :
-                "[INFO] StraightToStoryMode: startup flow already installed.") :
-            (storyChanged ? "[SUCCESS] StraightToStoryMode: startup flow removed." :
-                "[INFO] StraightToStoryMode: disabled; original landing menu unchanged."));
-        if (onlineChanged)
-            Logger::Log("[INFO] Startup: old landing filter checked and cleaned up.");
+        flowImage = image;
+        constexpr std::uint32_t profilePath[] = { parentNode, parentNode, parentNode, profileSentinel, waitForProfile };
+        constexpr std::uint32_t exitPath[] = { exitPoint };
+        constexpr std::uint32_t storyPath[] = { parentNode, 0x6A907C7D, 0x907E3EAE, 0x53903FFD, launchStory };
+        InitializeFlowLink(legalToProfile, "^.^.^.profile_flow_activity_sentinel.wait_for_profile", profilePath, 0);
+        InitializeFlowLink(profileToExit, "exit", exitPath, 2);
+        InitializeFlowLink(bootToStory, nullptr, storyPath, 0);
+        patchLegalFlow.store(skipLegal, std::memory_order_relaxed);
+        patchStoryFlow.store(straightToStoryMode, std::memory_order_relaxed);
+        HANDLE thread = CreateThread(nullptr, 0, &InstallStartupFlowWorker, image + flowTransitionRva, 0, nullptr);
+        if (thread)
+            CloseHandle(thread);
+        else
+            Logger::Log("[WARNING] Startup: could not start the runtime flow installer.");
     }
 
 }
@@ -1318,7 +917,7 @@ namespace Main::SkipIntro
 {
     void Initialize(bool skipIntroSplashes, bool skipLegal, bool straightToStoryMode)
     {
-        ApplyStartupFilePatches(skipLegal, straightToStoryMode);
+        InitializeStartupFlow(skipLegal, straightToStoryMode);
         if (skipIntroSplashes)
         {
             InstallSplashHook();
@@ -1330,6 +929,7 @@ namespace Main::SkipIntro
 
     void FinishStartup()
     {
+        flowStartupFinished.store(true, std::memory_order_release);
         startupHeartbeatEnabled.store(false, std::memory_order_release);
         LogStartupHeartbeat("ScriptMain startup summary");
         RemoveSplashHook();
