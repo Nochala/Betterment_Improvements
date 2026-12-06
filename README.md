@@ -26,19 +26,7 @@ A big project of mine that's deeply inspired by GTA IV Fusion Fix by ThirteenAG.
 ---
 
 ### Credits
-- [**alloc8or**](https://github.com/alloc8or) **-** _For RDR2 native documentation and reverse-engineering resources._
-
-- [**Halen84**](https://github.com/Halen84) **-** _For RDR2-Native-Menu-Base source._
- 
-- [**Shtivi**](https://github.com/Shtivi) **-** _For their RDR2-DualSense source._
-
-- [**Chiheb-Bacha**](https://github.com/Chiheb-Bacha) **-** _For open-source RDR2 modding tools and engine research._
-
-- [**baldurk**](https://github.com/Chiheb-Bacha) **-** _For developing RenderDoc._
-
-- [**Alexander Blade**](https://x.com/Alexander_Blade) **-** _For developing ScriptHookRDR2 and making native scripting possible._
-
-- [**CitizenFX developers**](https://github.com/citizenfx) **-** _For their open-source work on RedM and the RDR2 engine documentation._
+[**alloc8or**](https://github.com/alloc8or), [**Halen84**](https://github.com/Halen84), [**Shtivi**](https://github.com/Shtivi), [**Chiheb-Bacha**](https://github.com/Chiheb-Bacha), [**baldurk**](https://github.com/Chiheb-Bacha), [**Alexander Blade**](https://x.com/Alexander_Blade), [**CitizenFX developers**](https://github.com/citizenfx)
 ---
 ### License 
 
