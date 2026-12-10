@@ -85,7 +85,9 @@ namespace
     constexpr ULONGLONG horseWeaponInputMs = 50;
     constexpr ULONGLONG horseWeaponStableMs = 5000;
     constexpr ULONGLONG horseWeaponManualGraceMs = 5000;
+    constexpr ULONGLONG horseHolsterInputGraceMs = 350;
     constexpr ULONGLONG horseWeaponRestoreCooldownMs = 1200;
+    constexpr ULONGLONG horseWeaponTransferWindowMs = 2500;
     constexpr int horseWeaponPoints[] = { 0, 7, 8, 9, 10 };
 
     bool disableAutoEquip = false;
@@ -143,11 +145,14 @@ namespace
     std::uint32_t holsterControl = 0;
     std::uint32_t trackedWeapons[5] = {};
     ULONGLONG weaponChangedAt[5] = {};
+    ULONGLONG saddleTransferUntil[5] = {};
     unsigned char weaponRestoreAttempts[5] = {};
     ULONGLONG nextWeaponSample = 0;
     ULONGLONG nextWeaponInputCheck = 0;
     ULONGLONG mountedSince = 0;
     std::atomic<ULONGLONG> manualHolsterGraceUntil{ 0 };
+    std::atomic<ULONGLONG> explicitHolsterUntil{ 0 };
+    ULONGLONG weaponWheelUntil = 0;
     ULONGLONG lastWeaponRestore = 0;
     bool weaponTrackingReady = false;
     bool weaponSnapshotLogged = false;
@@ -199,6 +204,7 @@ namespace
         {
             trackedWeapons[i] = 0;
             weaponChangedAt[i] = 0;
+            saddleTransferUntil[i] = 0;
             weaponRestoreAttempts[i] = 0;
             lastReportedWeapons[i] = 0;
         }
@@ -206,6 +212,8 @@ namespace
         nextWeaponInputCheck = 0;
         mountedSince = 0;
         manualHolsterGraceUntil = 0;
+        explicitHolsterUntil = 0;
+        weaponWheelUntil = 0;
         lastWeaponRestore = 0;
         weaponTrackingReady = false;
         weaponSnapshotLogged = false;
@@ -438,8 +446,8 @@ namespace
         std::uint32_t requestedSlot = 0;
         if (!manager || !ReadGameValue(manager + 0x20, owner) || owner != player)
             return "weapon manager does not belong to mounted player";
-        if (GetTickCount64() < manualHolsterGraceUntil.load())
-            return "manual input grace";
+        if (GetTickCount64() < explicitHolsterUntil.load())
+            return "explicit holster input";
         if (!ReadGameValue(options, requestedSlot) || requestedSlot != 0)
             return "request does not select the hand slot";
         if (!ReadGameValue(manager + 0x88, slots) || !slots)
@@ -612,7 +620,14 @@ namespace
         if (hook.site)
             return std::memcmp(hook.site, hook.patch, sizeof(hook.patch)) == 0;
         if (std::memcmp(site, expectedSite, sizeof(expectedSite)) != 0)
+        {
+            char message[128] = {};
+            const auto offset = static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(site) -
+                reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)));
+            std::snprintf(message, sizeof(message), "[WARN] Horse: call-site bytes differ at RDR2.exe+0x%llX.", offset);
+            Logger::Log(message);
             return false;
+        }
 
         auto* relayPage = AllocateTimedSelectionRelay(reinterpret_cast<std::uintptr_t>(site));
         if (!relayPage)
@@ -668,7 +683,11 @@ namespace
             if (InstallSelectionCall(timedSelectionCall, image + 0x1102D2E, timedSelectionBytes,
                 &OnTimedWeaponSelection))
                 Logger::Log("[SUCCESS] Horse: timed stow hook enabled.");
+            else
+                Logger::Log("[WARN] Horse: timed stow call could not be patched.");
         }
+        else
+            Logger::Log("[WARN] Horse: timed stow target bytes differ.");
 
         constexpr std::uint8_t fistsEntry[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x30 };
         constexpr std::uint8_t managerEntry[] = { 0x8B, 0x81, 0x9C, 0, 0, 0, 0x25, 0xFF, 0xFF, 0x01, 0 };
@@ -683,9 +702,11 @@ namespace
             if (InstallSelectionCall(queuedFistsCall, image + 0x110278E, queuedFistsBytes,
                 &OnQueuedFistsSelection))
                 Logger::Log("[SUCCESS] Horse: queued return-to-Fists hook enabled.");
+            else
+                Logger::Log("[WARN] Horse: queued return-to-Fists call could not be patched.");
         }
-        if (!timedSelectionCall.site || !queuedFistsCall.site)
-            Logger::Log("[WARN] Horse: one or more mounted weapon hooks could not be installed.");
+        else
+            Logger::Log("[WARN] Horse: queued return-to-Fists target or weapon manager bytes differ.");
     }
 
     void InstallHorseNoShowHook()
@@ -772,13 +793,33 @@ namespace
         return true;
     }
 
+    void RestoreCarriedWeapon(std::uint64_t ped, int slot, ULONGLONG now)
+    {
+        nativeInit(setCurrentPedWeapon);
+        nativePush64(ped);
+        nativePush64(trackedWeapons[slot]);
+        nativePush64(0);
+        nativePush64(static_cast<std::uint64_t>(horseWeaponPoints[slot]));
+        nativePush64(0);
+        nativePush64(0);
+        nativeCall();
+        lastWeaponRestore = now;
+    }
+
     void UpdateWeaponTracking(std::uint64_t ped, ULONGLONG now, bool onMount)
     {
         if (onMount || now >= nextWeaponInputCheck)
         {
             nextWeaponInputCheck = now + horseWeaponInputMs;
-            if (Pressed(wheelControl) || JustReleased(wheelControl) ||
-                JustPressed(holsterControl) || JustReleased(holsterControl))
+            if (WeaponWheelActive())
+            {
+                weaponWheelUntil = now + horseHolsterInputGraceMs;
+                explicitHolsterUntil = 0;
+            }
+            const bool holsterInput = JustPressed(holsterControl) || JustReleased(holsterControl);
+            if (holsterInput && now >= weaponWheelUntil)
+                explicitHolsterUntil = now + horseHolsterInputGraceMs;
+            if (Pressed(wheelControl) || JustReleased(wheelControl) || holsterInput)
                 manualHolsterGraceUntil = now + horseWeaponManualGraceMs;
         }
 
@@ -855,18 +896,46 @@ namespace
                 Logger::Debug(message);
                 lastReportedWeapons[i] = current[i];
             }
+            const bool automaticTransition = onMount && !wheelActive && now >= manualHolsterGraceUntil;
+            const bool carrySlotEmpty = current[i] == 0 || current[i] == unarmedWeapon;
+            const bool restoreReady = lastWeaponRestore == 0 || now - lastWeaponRestore >= horseWeaponRestoreCooldownMs;
+            if (!automaticTransition || now >= saddleTransferUntil[i] ||
+                (!carrySlotEmpty && current[i] != trackedWeapons[i]))
+                saddleTransferUntil[i] = 0;
+
+            if (automaticTransition && carrySlotEmpty && current[0] == trackedWeapons[i] &&
+                InvokeInt(isWeaponHolsterStateChanging, ped) && IsLongarm(trackedWeapons[i]))
+            {
+                if (saddleTransferUntil[i] == 0 && restoreReady &&
+                    now - weaponChangedAt[i] >= horseWeaponStableMs)
+                    saddleTransferUntil[i] = now + horseWeaponTransferWindowMs;
+                continue;
+            }
+
+            if (saddleTransferUntil[i] != 0 && restoreReady && current[0] == unarmedWeapon)
+            {
+                const auto mount = InvokeInt(getMount, ped);
+                if (mount && InvokeInt(getWeaponFromHorseHolster, mount) == trackedWeapons[i])
+                {
+                    saddleTransferUntil[i] = 0;
+                    RestoreCarriedWeapon(ped, i, now);
+                    ++weaponRestoreAttempts[i];
+                    if (Logger::IsDebugEnabled())
+                    {
+                        char message[160] = {};
+                        std::snprintf(message, sizeof(message), "Horse: restoring confirmed saddle transfer slot=%d weapon=%08X",
+                            horseWeaponPoints[i], trackedWeapons[i]);
+                        Logger::Debug(message);
+                    }
+                    continue;
+                }
+            }
+
             if (current[i] == trackedWeapons[i])
             {
                 weaponRestoreAttempts[i] = 0;
                 continue;
             }
-
-            const bool automaticTransition = onMount && !wheelActive && now >= manualHolsterGraceUntil;
-            const bool carrySlotEmpty = current[i] == 0 || current[i] == unarmedWeapon;
-            if (automaticTransition && carrySlotEmpty && current[0] == trackedWeapons[i] &&
-                trackedWeapons[i] != 0 && trackedWeapons[i] != unarmedWeapon &&
-                InvokeInt(isWeaponHolsterStateChanging, ped) && IsLongarm(trackedWeapons[i]))
-                continue;
 
             bool weaponMoved = false;
             for (int j = 0; j < 5; ++j)
@@ -888,17 +957,9 @@ namespace
 
             if (lostLongarm && weaponRestoreAttempts[i] < 2)
             {
-                if (lastWeaponRestore == 0 || now - lastWeaponRestore >= horseWeaponRestoreCooldownMs)
+                if (restoreReady && saddleTransferUntil[i] == 0)
                 {
-                    nativeInit(setCurrentPedWeapon);
-                    nativePush64(ped);
-                    nativePush64(trackedWeapons[i]);
-                    nativePush64(0);
-                    nativePush64(1);
-                    nativePush64(0);
-                    nativePush64(0);
-                    nativeCall();
-                    lastWeaponRestore = now;
+                    RestoreCarriedWeapon(ped, i, now);
                     ++weaponRestoreAttempts[i];
                     if (Logger::IsDebugEnabled())
                     {
@@ -911,6 +972,7 @@ namespace
                 continue;
             }
 
+            saddleTransferUntil[i] = 0;
             trackedWeapons[i] = current[i];
             weaponChangedAt[i] = now;
             weaponRestoreAttempts[i] = 0;

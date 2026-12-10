@@ -38,7 +38,10 @@ namespace Main::ModReload
             L"ExtendPedMemoryLimits", L"ExtendStreamingPools", L"ExtendAssetPools",
             L"OptimizeStreamingMemory", L"TextureStreamingStutterFix", L"ImproveTextureStreaming",
             L"CrashDiagnostics", L"DumpNativeHashes", L"EnableDLSSAutoExposure",
-            L"RemoveBlackBars", L"SkipIntroSplashes", L"SkipLegal", L"StraightToStoryMode"
+            L"RemoveBlackBars", L"SkipIntroSplashes", L"SkipLegal", L"StraightToStoryMode",
+            L"DisableSpecialEditionContent", L"IncreaseWaterReflectionResolution", L"ImproveWaterReflectionDetail",
+            L"UseDetailedCubemapTrees", L"DisableWaterReflectionHeightField", L"ExtendWaterCubemapFallback",
+            L"EnableVulkanWaterRayTracing"
         };
         for (const wchar_t* restartKey : keys)
             if (matches(key, restartKey))
@@ -78,6 +81,13 @@ namespace Main::ModReload
         keepStartup(current.skipLegal, next.skipLegal);
         keepStartup(current.straightToStoryMode, next.straightToStoryMode);
         keepStartup(current.removeBlackBars, next.removeBlackBars);
+        keepStartup(current.disableSpecialEditionContent, next.disableSpecialEditionContent);
+        keepStartup(current.increaseWaterReflectionResolution, next.increaseWaterReflectionResolution);
+        keepStartup(current.improveWaterReflectionDetail, next.improveWaterReflectionDetail);
+        keepStartup(current.useDetailedCubemapTrees, next.useDetailedCubemapTrees);
+        keepStartup(current.disableWaterReflectionHeightField, next.disableWaterReflectionHeightField);
+        keepStartup(current.extendWaterCubemapFallback, next.extendWaterCubemapFallback);
+        keepStartup(current.enableVulkanWaterRayTracing, next.enableVulkanWaterRayTracing);
 
         if (current.noAutoAmmoPickup != next.noAutoAmmoPickup)
             Main::Looting::SetNoAutoAmmoPickup(next.enabled && next.noAutoAmmoPickup);

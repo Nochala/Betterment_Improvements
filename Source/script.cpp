@@ -5,6 +5,7 @@
 #include "../Headers/Version.h"
 #include "../Main/Headers/CrashFixes.h"
 #include "../Main/Headers/NotifStats.h"
+#include "../Main/Headers/GeneralSettings.h"
 #include "../Main/Headers/Helpers/Language.h"
 #include <string>
 
@@ -16,6 +17,7 @@ void ScriptMain()
     if (Logger::IsDebugEnabled())
         Logger::Debug((std::string("Language: game locale=") + Main::Language::GetCurrentLocale()).c_str());
     GameplayFixes::Initialize();
+    Main::GeneralSettings::VerifyLoadedGame();
     Logger::Log("[SUCCESS] ScriptMain: initialization complete.");
 
     bool firstUpdate = true;

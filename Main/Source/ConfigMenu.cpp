@@ -407,6 +407,7 @@ namespace
             { L"Gameplay", L"DisableAutoHorseEquip", L"true" },
             { L"Gameplay", L"DisableAutoHorseHolster", L"true" },
             { L"Gameplay", L"DisableOutOfBoundSnipers", L"false" },
+            { L"Gameplay", L"DisableSpecialEditionContent", L"false" },
             { L"Gameplay", L"DisableHonorLossWhenMasked", L"true" },
             { L"Gameplay", L"DisableBodySearchHonorLoss", L"false" },
             { L"Gameplay", L"DisableAntagonizeHonorLoss", L"false" },
@@ -439,6 +440,12 @@ namespace
             { L"Visual", L"DisableFilmGrain", L"false" },
             { L"Visual", L"DisableScreenSpaceShadows", L"false" },
             { L"Visual", L"DisableScreenSpaceReflections", L"false" },
+            { L"Visual", L"IncreaseWaterReflectionResolution", L"false" },
+            { L"Visual", L"ImproveWaterReflectionDetail", L"false" },
+            { L"Visual", L"UseDetailedCubemapTrees", L"false" },
+            { L"Visual", L"ExtendWaterCubemapFallback", L"false" },
+            { L"Visual", L"EnableVulkanWaterRayTracing", L"false" },
+            { L"Visual", L"DisableWaterReflectionHeightField", L"false" },
             { L"Visual", L"DisableCompositeDithering", L"false" },
             { L"Visual", L"EnableDLSSAutoExposure", L"false" },
             { L"Visual", L"FixFullscreenTabOut", L"true" },
@@ -481,6 +488,7 @@ namespace
             { L"Gameplay", L"DisableAutoHorseEquip", "GENERAL" },
             { L"Gameplay", L"DisableAutoHorseHolster", "GENERAL" },
             { L"Gameplay", L"DisableOutOfBoundSnipers", "GENERAL" },
+            { L"Gameplay", L"DisableSpecialEditionContent", "GENERAL" },
             { L"Gameplay", L"DisableHonorLossWhenMasked", "HONOR" },
             { L"Gameplay", L"DisableBodySearchHonorLoss", "HONOR" },
             { L"Gameplay", L"DisableAntagonizeHonorLoss", "HONOR" },
@@ -517,6 +525,12 @@ namespace
             { L"Visual", L"DisableFilmGrain", "Graphics" },
             { L"Visual", L"DisableScreenSpaceShadows", "Graphics" },
             { L"Visual", L"DisableScreenSpaceReflections", "Graphics" },
+            { L"Visual", L"IncreaseWaterReflectionResolution", "Graphics" },
+            { L"Visual", L"ImproveWaterReflectionDetail", "Graphics" },
+            { L"Visual", L"UseDetailedCubemapTrees", "Graphics" },
+            { L"Visual", L"ExtendWaterCubemapFallback", "Graphics" },
+            { L"Visual", L"EnableVulkanWaterRayTracing", "Graphics" },
+            { L"Visual", L"DisableWaterReflectionHeightField", "Graphics" },
             { L"Visual", L"DisableCompositeDithering", "Graphics" },
             { L"Visual", L"EnableDLSSAutoExposure", "DISPLAY" },
             { L"Visual", L"FixFullscreenTabOut", "DISPLAY" },
@@ -542,15 +556,15 @@ namespace
         return nullptr;
     }
 
-    void ReloadSections()
+    void ReadSections(const std::wstring& path, Section& general, std::vector<Section>& categories)
     {
-        sections.clear();
-        generalSection = Section{};
-        generalSection.name = L"General";
-        if (configPath.empty())
+        categories.clear();
+        general = Section{};
+        general.name = L"General";
+        if (path.empty())
             return;
         std::vector<wchar_t> names(32768, L'\0');
-        const DWORD nameLength = GetPrivateProfileSectionNamesW(names.data(), static_cast<DWORD>(names.size()), configPath.c_str());
+        const DWORD nameLength = GetPrivateProfileSectionNamesW(names.data(), static_cast<DWORD>(names.size()), path.c_str());
         if (!nameLength || nameLength >= names.size() - 2)
             return;
         for (const wchar_t* name = names.data(); *name; name += std::wcslen(name) + 1)
@@ -560,7 +574,7 @@ namespace
             Section section;
             section.name = name;
             std::vector<wchar_t> data(65536, L'\0');
-            const DWORD sectionLength = GetPrivateProfileSectionW(name, data.data(), static_cast<DWORD>(data.size()), configPath.c_str());
+            const DWORD sectionLength = GetPrivateProfileSectionW(name, data.data(), static_cast<DWORD>(data.size()), path.c_str());
             if (sectionLength && sectionLength < data.size() - 2)
             {
                 for (const wchar_t* line = data.data(); *line; line += std::wcslen(line) + 1)
@@ -578,10 +592,15 @@ namespace
                 }
             }
             if (Same(section.name, L"General"))
-                generalSection = std::move(section);
+                general = std::move(section);
             else if (!section.entries.empty())
-                sections.push_back(std::move(section));
+                categories.push_back(std::move(section));
         }
+    }
+
+    void ReloadSections()
+    {
+        ReadSections(configPath, generalSection, sections);
         for (auto& section : sections)
             for (auto& entry : section.entries)
             {
@@ -952,6 +971,8 @@ namespace
         return Abbreviate(entry.value, 17);
     }
 
+    std::string SettingDescription(const Entry& setting);
+
     std::string HoverDescription()
     {
         if (page == Page::Root)
@@ -1011,7 +1032,11 @@ namespace
                 MenuText("Restore this category's defaults. Save from the main menu to keep them.");
         if (selected < 0 || selected >= static_cast<int>(options.size()))
             return {};
-        const auto& setting = options[selected];
+        return SettingDescription(options[selected]);
+    }
+
+    std::string SettingDescription(const Entry& setting)
+    {
         struct HelpText { const wchar_t* key; const char* description; };
         static constexpr HelpText help[] =
         {
@@ -1053,6 +1078,12 @@ namespace
             { L"DisableFilmGrain", "Disables film grain from weather and timecycle modifiers. Visual difference is minimal due to visual preservation." },
             { L"DisableScreenSpaceShadows", "Turns off directional screen-space shadow opacity live. Turn this off to restore the game values." },
             { L"DisableScreenSpaceReflections", "Turns off screen-space reflections on water live. Turn this off to restore the game setting." },
+            { L"IncreaseWaterReflectionResolution", "Doubles the width and height of the water reflection buffer on Vulkan. At High Water Reflection Quality, the buffer is 2048 x 1024." },
+            { L"ImproveWaterReflectionDetail", "Preserves finer detail by reducing water reflection blur and history blending on Vulkan. Requires a game restart." },
+            { L"UseDetailedCubemapTrees", "Draws detailed tree meshes in the Vulkan reflection cubemap. Requires a game restart." },
+            { L"ExtendWaterCubemapFallback", "Extends the reach of the Vulkan water cubemap when screen-space reflections lose coverage. Requires a game restart." },
+            { L"EnableVulkanWaterRayTracing", "Requests hardware ray tracing during Vulkan startup and logs the result. Diagnostic only. Requires a game restart." },
+            { L"DisableWaterReflectionHeightField", "Bypasses the simplified terrain and scenery reflection trace on Vulkan. Requires a game restart." },
             { L"DisableCompositeDithering", "Disables blue-noise dithering in the final composite. This may make color banding visible." },
             { L"CameraFOVOffset", "Adjusts the camera field-of-view offset." },
             { L"EnableDLSSAutoExposure", "Enables automatic exposure handling for DLSS." },
@@ -1089,6 +1120,7 @@ namespace
             { L"DisableBodySearchHonorLoss", "Prevents Honor loss when searching bodies." },
             { L"DisableAntagonizeHonorLoss", "Prevents Honor loss from antagonizing characters." },
             { L"DisableOutOfBoundSnipers", "Disables snipers used to enforce restricted map areas." },
+            { L"DisableSpecialEditionContent", "Disables Special Edition content and bonuses in Story Mode. Previously claimed items stay in your save." },
             { L"DisableAutoReload", "Stops weapons from automatically reloading." },
             { L"DisableDeadEyeAutoReload", "Stops Dead Eye from automatically reloading weapons." },
             { L"DisableEmptyAutoReload", "Stops automatic reloads when ammunition runs out." },
@@ -1435,7 +1467,12 @@ namespace
         ScreenText(MenuText("Delete: None   Backspace: Cancel"), 0.033f, 0.132f, 0.19f, 213, 207, 198);
     }
 
-    void StageEntryValue(Section& section, Entry& entry, const std::wstring& next);
+    decltype(pendingChanges) nativeRuntimeChanges;
+    bool nativeReloadRequested = false;
+    std::atomic<bool> nativeBindingCapture{ false };
+    std::atomic<int> nativeCapturedKey{ 0 };
+
+    void StageEntryValue(Section& section, Entry& entry, const std::wstring& next, bool deferRuntime = false);
 
     bool SaveCapturedBinding(int mode, int key)
     {
@@ -1483,7 +1520,7 @@ namespace
         return left == right;
     }
 
-    void StageEntryValue(Section& section, Entry& entry, const std::wstring& next)
+    void StageEntryValue(Section& section, Entry& entry, const std::wstring& next, bool deferRuntime)
     {
         if (MatchesEntryValue(entry, next, entry.value))
             return;
@@ -1503,20 +1540,23 @@ namespace
             pendingChanges.erase(key);
         else
             pendingChanges[key] = next;
-        GameplayFixes::ApplyMenuSetting(section.name.c_str(), entry.key.c_str(), next);
+        if (deferRuntime)
+            nativeRuntimeChanges[key] = next;
+        else
+        {
+            nativeRuntimeChanges.erase(key);
+            GameplayFixes::ApplyMenuSetting(section.name.c_str(), entry.key.c_str(), next);
+        }
         actionStatus.clear();
     }
 
-    void RestoreSectionDefaults()
+    void RestoreSectionDefaults(Section& section, bool deferRuntime = false)
     {
-        Section* section = SelectedSection();
-        if (!section)
-            return;
-        for (auto& entry : section->entries)
+        for (auto& entry : section.entries)
         {
-            const wchar_t* defaultValue = DefaultSettingValue(section->name, entry.key);
+            const wchar_t* defaultValue = DefaultSettingValue(section.name, entry.key);
             if (defaultValue)
-                StageEntryValue(*section, entry, defaultValue);
+                StageEntryValue(section, entry, defaultValue, deferRuntime);
         }
         actionStatus = MenuText("Category defaults selected. Save settings to keep them.");
     }
@@ -1582,6 +1622,17 @@ namespace
         return true;
     }
 
+    bool ReloadMenuSettings(bool& restartNeeded)
+    {
+        const bool reloaded = GameplayFixes::Reload(&restartNeeded, &pendingChanges);
+        if (reloaded)
+        {
+            restartPendingFromDisk = restartNeeded;
+            ReloadSections();
+        }
+        return reloaded;
+    }
+
     bool SaveAllSettings()
     {
         if (configPath.empty())
@@ -1631,12 +1682,240 @@ namespace
 
 namespace Main::ConfigMenu
 {
-    void Initialize(const std::wstring& iniPath, const GameplayFixes::Settings& settings)
+    namespace
+    {
+        struct MenuPreference
+        {
+            const wchar_t* key;
+            const char* label;
+            int* number;
+            bool* toggle;
+            int minimum;
+            int maximum;
+            int step;
+        };
+
+        const MenuPreference preferences[] = {
+            { L"PositionX", "Position X", &menuPositionX, nullptr, 0, 100, 1 },
+            { L"PositionY", "Position Y", &menuPositionY, nullptr, 0, 100, 1 },
+            { L"Size", "Size", &menuSize, nullptr, 70, 130, 10 },
+            { L"Opacity", "Opacity", &menuOpacity, nullptr, 30, 100, 10 },
+            { L"FPSCounter", "FPS Counter", nullptr, &fpsCounterEnabled, 0, 1, 1 },
+            { L"MenuAudio", "Menu Audio", nullptr, &menuAudioEnabled, 0, 1, 1 },
+        };
+
+        Section* FindNativeSection(const std::wstring& name)
+        {
+            if (Same(name, L"General"))
+                return &generalSection;
+            const auto found = std::find_if(sections.begin(), sections.end(), [&](const Section& section)
+            {
+                return Same(section.name, name.c_str());
+            });
+            return found == sections.end() ? nullptr : &*found;
+        }
+
+        Entry* FindNativeEntry(Section* section, const std::wstring& key)
+        {
+            if (!section)
+                return nullptr;
+            const auto found = std::find_if(section->entries.begin(), section->entries.end(), [&](const Entry& entry)
+            {
+                return Same(entry.key, key.c_str());
+            });
+            return found == section->entries.end() ? nullptr : &*found;
+        }
+    }
+
+    std::vector<NativeOption> ReadNativeOptions(const std::wstring& iniPath)
+    {
+        using Type = NativeOption::Type;
+        Section general;
+        std::vector<Section> categories;
+        ReadSections(iniPath, general, categories);
+
+        std::vector<NativeOption> options;
+        const auto addAction = [&](const std::wstring& section, const wchar_t* key, const char* label,
+            const std::string& group, const std::string& subgroup, Type type)
+        {
+            options.push_back({ section, key, MenuText(label), group, subgroup, type, 0, 0, 0, 0, false, {} });
+        };
+        const auto menu = MenuText("Menu Settings");
+        for (const auto& pref : preferences)
+        {
+            options.push_back({ L"", pref.key, MenuText(pref.label), menu, "",
+                pref.toggle ? Type::Toggle : Type::Slider,
+                static_cast<float>(pref.toggle ? *pref.toggle : *pref.number),
+                static_cast<float>(pref.minimum), static_cast<float>(pref.maximum),
+                static_cast<float>(pref.step), false, {} });
+        }
+        addAction(L"", L"RestoreDefaults", "Restore Defaults", menu, "", Type::RestoreDefaults);
+
+        const auto append = [&](const Section& section, const std::string& group, const std::string& category)
+        {
+            for (const auto& entry : section.entries)
+            {
+                const auto change = pendingChanges.find({ section.name, entry.key });
+                const auto& current = change == pendingChanges.end() ? entry.value : change->second;
+                Type type;
+                float value = 0.0f;
+                switch (entry.type)
+                {
+                case ValueType::Boolean:
+                    type = Type::Toggle;
+                    value = Same(current, L"true") ? 1.0f : 0.0f;
+                    break;
+                case ValueType::Number:
+                    type = Type::Slider;
+                    if (!ParseNumber(current, value))
+                        value = GameplayFixes::defaultFramerateLimit;
+                    value = std::clamp(value, entry.minValue, entry.maxValue);
+                    break;
+                case ValueType::MenuKey:
+                    type = Type::KeyBinding;
+                    break;
+                case ValueType::Modifier:
+                    type = Type::ModifierBinding;
+                    break;
+                default:
+                    type = Type::Text;
+                    break;
+                }
+                const auto label = Narrow(SettingsLabel(entry.key));
+                options.push_back({ section.name, entry.key, MenuText(label.c_str()), group, category, type,
+                    value, entry.minValue, entry.maxValue, entry.increment,
+                    Main::ModReload::RequiresGameRestart(section.name.c_str(), entry.key.c_str()),
+                    type == Type::KeyBinding || type == Type::ModifierBinding || type == Type::Text ? current : std::wstring{},
+                    {}, SettingDescription(entry) });
+                const char* heading = SubcategoryName(section.name, entry.key);
+                if (heading)
+                    options.back().subheading = MenuText(heading);
+            }
+            addAction(section.name, L"RestoreDefaults", "Restore Defaults", group, category, Type::RestoreDefaults);
+        };
+
+        append(general, MenuText("General Settings"), "");
+        const auto features = MenuText("Feature Settings");
+        for (const auto& section : categories)
+            append(section, features, Narrow(section.name));
+        addAction(L"", L"Save", "Save Settings to .ini", "", "", Type::Save);
+        addAction(L"", L"Reload", "Reload Mod", "", "", Type::Reload);
+        return options;
+    }
+
+    bool SetNativeOption(const NativeOption& option, float value)
+    {
+        using Type = NativeOption::Type;
+        if (configPath.empty() || !std::isfinite(value))
+            return false;
+        if (option.section.empty())
+        {
+            for (const auto& pref : preferences)
+            {
+                if (!Same(option.key, pref.key))
+                    continue;
+                if (pref.toggle && option.type == Type::Toggle)
+                    *pref.toggle = value != 0.0f;
+                else if (pref.number && option.type == Type::Slider && value >= pref.minimum && value <= pref.maximum)
+                    *pref.number = static_cast<int>(std::round(value));
+                else
+                    return false;
+                RefreshMenuPreferencesDirty();
+                return true;
+            }
+            return false;
+        }
+        ReloadSections();
+        auto* section = FindNativeSection(option.section);
+        auto* entry = FindNativeEntry(section, option.key);
+        if (!entry)
+            return false;
+        if (entry->type == ValueType::Boolean && option.type == Type::Toggle)
+            StageEntryValue(*section, *entry, value != 0.0f ? L"true" : L"false", true);
+        else if (entry->type == ValueType::Number && option.type == Type::Slider &&
+            value >= entry->minValue && value <= entry->maxValue)
+        {
+            wchar_t number[32] = {};
+            swprintf_s(number, entry->increment >= 1.0f ? L"%.0f" : L"%.2f", static_cast<double>(value));
+            StageEntryValue(*section, *entry, number, true);
+        }
+        else
+            return false;
+        return true;
+    }
+
+    bool SetNativeBinding(const NativeOption& option, int virtualKey)
+    {
+        if (configPath.empty() || virtualKey < 0 || virtualKey > 255)
+            return false;
+        ReloadSections();
+        auto* section = FindNativeSection(option.section);
+        auto* entry = FindNativeEntry(section, option.key);
+        if (!entry || (entry->type != ValueType::MenuKey && entry->type != ValueType::Modifier))
+            return false;
+        StageEntryValue(*section, *entry, virtualKey == 0 ? L"none" : KeyName(static_cast<DWORD>(virtualKey)), true);
+        return true;
+    }
+
+    bool RunNativeAction(const NativeOption& option, bool& restartRequired)
+    {
+        using Type = NativeOption::Type;
+        restartRequired = false;
+        if (configPath.empty())
+            return false;
+        ReloadSections();
+        switch (option.type)
+        {
+        case Type::RestoreDefaults:
+            if (option.section.empty())
+                RestoreMenuDefaults();
+            else if (auto* section = FindNativeSection(option.section))
+                RestoreSectionDefaults(*section, true);
+            else
+                return false;
+            return true;
+        case Type::Save:
+        {
+            const bool saved = SaveAllSettings();
+            restartRequired = restartPendingFromDisk || !originalRestartValues.empty();
+            return saved;
+        }
+        case Type::Reload:
+            nativeReloadRequested = true;
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    void BeginNativeBindingCapture()
+    {
+        nativeCapturedKey.store(0, std::memory_order_relaxed);
+        nativeBindingCapture.store(true, std::memory_order_release);
+    }
+
+    void CancelNativeBindingCapture()
+    {
+        nativeBindingCapture.store(false, std::memory_order_release);
+        nativeCapturedKey.store(0, std::memory_order_relaxed);
+    }
+
+    int PollNativeBindingCapture()
+    {
+        return nativeCapturedKey.exchange(0, std::memory_order_acq_rel);
+    }
+
+    void PrepareNativeOptions(const std::wstring& iniPath)
     {
         configPath = iniPath;
         cachePath = CacheFilePath(iniPath);
         if (!menuPreferencesDirty)
             LoadMenuPreferences();
+    }
+
+    void Initialize(const std::wstring& iniPath, const GameplayFixes::Settings& settings)
+    {
+        PrepareNativeOptions(iniPath);
         if (!settings.settingsMenu)
         {
             menuOpen.store(false, std::memory_order_release);
@@ -1661,6 +1940,9 @@ namespace Main::ConfigMenu
         capturedKey.store(0, std::memory_order_release);
         captureMode.store(0, std::memory_order_release);
         pendingChanges.clear();
+        nativeRuntimeChanges.clear();
+        nativeReloadRequested = false;
+        CancelNativeBindingCapture();
         originalRestartValues.clear();
         restartPendingFromDisk = false;
         menuPreferencesDirty = false;
@@ -1680,6 +1962,13 @@ namespace Main::ConfigMenu
 
     void OnKeyboard(DWORD key, WORD, BYTE scanCode, BOOL isExtended, BOOL, BOOL wasDownBefore, BOOL isUpNow)
     {
+        if (nativeBindingCapture.load(std::memory_order_acquire))
+        {
+            if (!isUpNow && !wasDownBefore && key > 0 && key < 256)
+                nativeCapturedKey.store(key == VK_BACK || key == VK_ESCAPE ? -1 :
+                    key == VK_DELETE ? -2 : static_cast<int>(key), std::memory_order_release);
+            return;
+        }
         if (!configured.load(std::memory_order_acquire) || isUpNow || (isExtended && key == VK_RETURN))
             return;
 
@@ -1741,6 +2030,18 @@ namespace Main::ConfigMenu
 
     void Update()
     {
+        if ((!nativeRuntimeChanges.empty() || nativeReloadRequested) && EngineReady())
+        {
+            if (nativeReloadRequested)
+            {
+                bool restartNeeded = false;
+                ReloadMenuSettings(restartNeeded);
+                nativeReloadRequested = false;
+            }
+            for (const auto& [setting, value] : nativeRuntimeChanges)
+                GameplayFixes::ApplyMenuSetting(setting.first.c_str(), setting.second.c_str(), value);
+            nativeRuntimeChanges.clear();
+        }
         DrawFpsCounter();
         if (!configured.load(std::memory_order_acquire))
             return;
@@ -1860,12 +2161,7 @@ namespace Main::ConfigMenu
                     else
                     {
                         bool restartNeeded = false;
-                        const bool reloaded = GameplayFixes::Reload(&restartNeeded, &pendingChanges);
-                        if (reloaded)
-                        {
-                            restartPendingFromDisk = restartNeeded;
-                            ReloadSections();
-                        }
+                        const bool reloaded = ReloadMenuSettings(restartNeeded);
                         actionStatus = !reloaded ? MenuText("Reload failed. Check log.") : restartNeeded ?
                             Main::Language::Translate("Menu.ReloadSettings.RestartRequired",
                                 "Runtime reloaded. Restart RDR2 for startup fixes.") :
@@ -1914,7 +2210,7 @@ namespace Main::ConfigMenu
                     {
                         if (actions & Select)
                         {
-                            RestoreSectionDefaults();
+                            RestoreSectionDefaults(*section);
                             PlayMenuSound("SELECT");
                         }
                     }

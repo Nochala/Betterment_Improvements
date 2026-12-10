@@ -11,7 +11,8 @@ namespace Main::CrashFixes
     void InitializeCrashDiagnostics(bool enabled, bool graphicsHooks);
     void InitializeFramerateCap(int fps);
     void SetFramerateLimit(int fps);
-    void InitializeScreenSpaceShadowFix(bool enabled);
+    void InitializeShaderFixes(bool screenSpaceShadows, bool waterReflectionDetail,
+        bool disableWaterReflectionHeightField, bool extendWaterCubemapFallback, bool enableVulkanWaterRayTracing);
     void RecordCrashDiagnosticsHeartbeat();
     void ReportCrashDiagnosticsStatus();
     void ShutdownCrashDiagnostics();

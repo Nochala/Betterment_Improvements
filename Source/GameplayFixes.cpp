@@ -8,6 +8,7 @@
 #include "Main/Headers/CrashFixes.h"
 #include "Main/Headers/Gunz.h"
 #include "Main/Headers/ConfigMenu.h"
+#include "Main/Headers/GeneralSettings.h"
 #include "Main/Headers/NotifStats.h"
 #include "Main/Headers/Helpers/ModReload.h"
 #include "Main/Headers/Helpers/Language.h"
@@ -515,6 +516,9 @@ namespace
         success = migrateGameplayOption(L"DisableAntagonizeHonorLoss", L"DisableAntagonizehHonorLoss", nullptr,
             L"false") && success;
 
+        if (ReadIniString(path, L"Gameplay", L"DisableSpecialEditionContent", L"").empty())
+            success = WriteIniValue(path, L"Gameplay", L"DisableSpecialEditionContent", L"false") && success;
+
         existing[0] = L'\0';
         GetPrivateProfileStringW(L"Gameplay", L"DisableOutOfBoundSnipers", L"", existing, 8, path.c_str());
         if (existing[0] == L'\0')
@@ -622,6 +626,18 @@ namespace
             success = WriteIniValue(path, L"Visual", L"DisableScreenSpaceShadows", L"false") && success;
         if (ReadIniString(path, L"Visual", L"DisableScreenSpaceReflections", L"").empty())
             success = WriteIniValue(path, L"Visual", L"DisableScreenSpaceReflections", L"false") && success;
+        if (ReadIniString(path, L"Visual", L"IncreaseWaterReflectionResolution", L"").empty())
+            success = WriteIniValue(path, L"Visual", L"IncreaseWaterReflectionResolution", L"false") && success;
+        if (ReadIniString(path, L"Visual", L"ImproveWaterReflectionDetail", L"").empty())
+            success = WriteIniValue(path, L"Visual", L"ImproveWaterReflectionDetail", L"false") && success;
+        if (ReadIniString(path, L"Visual", L"UseDetailedCubemapTrees", L"").empty())
+            success = WriteIniValue(path, L"Visual", L"UseDetailedCubemapTrees", L"false") && success;
+        if (ReadIniString(path, L"Visual", L"DisableWaterReflectionHeightField", L"").empty())
+            success = WriteIniValue(path, L"Visual", L"DisableWaterReflectionHeightField", L"false") && success;
+        if (ReadIniString(path, L"Visual", L"ExtendWaterCubemapFallback", L"").empty())
+            success = WriteIniValue(path, L"Visual", L"ExtendWaterCubemapFallback", L"false") && success;
+        if (ReadIniString(path, L"Visual", L"EnableVulkanWaterRayTracing", L"").empty())
+            success = WriteIniValue(path, L"Visual", L"EnableVulkanWaterRayTracing", L"false") && success;
 
         if (ReadIniString(path, L"Visual", L"ReduceColorCorrection", L"").empty())
             success = WriteIniValue(path, L"Visual", L"ReduceColorCorrection", L"60") && success;
@@ -939,6 +955,7 @@ namespace
         { L"Gameplay", L"DisableBodySearchHonorLoss", &GameplayFixes::Settings::disableBodySearchHonorLoss, true },
         { L"Gameplay", L"DisableAntagonizeHonorLoss", &GameplayFixes::Settings::disableAntagonizeHonorLoss, false },
         { L"Gameplay", L"DisableOutOfBoundSnipers", &GameplayFixes::Settings::disableOutOfBoundSnipers, false },
+        { L"Gameplay", L"DisableSpecialEditionContent", &GameplayFixes::Settings::disableSpecialEditionContent, false },
         { L"Startup", L"SkipIntroSplashes", &GameplayFixes::Settings::skipIntroSplashes, true },
         { L"Startup", L"SkipLegal", &GameplayFixes::Settings::skipLegal, true },
         { L"Startup", L"StraightToStoryMode", &GameplayFixes::Settings::straightToStoryMode, false },
@@ -949,6 +966,12 @@ namespace
         { L"Visual", L"DisableFilmGrain", &GameplayFixes::Settings::disableFilmGrain, false },
         { L"Visual", L"DisableScreenSpaceShadows", &GameplayFixes::Settings::disableScreenSpaceShadows, false },
         { L"Visual", L"DisableScreenSpaceReflections", &GameplayFixes::Settings::disableScreenSpaceReflections, false },
+        { L"Visual", L"IncreaseWaterReflectionResolution", &GameplayFixes::Settings::increaseWaterReflectionResolution, false },
+        { L"Visual", L"ImproveWaterReflectionDetail", &GameplayFixes::Settings::improveWaterReflectionDetail, false },
+        { L"Visual", L"UseDetailedCubemapTrees", &GameplayFixes::Settings::useDetailedCubemapTrees, false },
+        { L"Visual", L"DisableWaterReflectionHeightField", &GameplayFixes::Settings::disableWaterReflectionHeightField, false },
+        { L"Visual", L"ExtendWaterCubemapFallback", &GameplayFixes::Settings::extendWaterCubemapFallback, false },
+        { L"Visual", L"EnableVulkanWaterRayTracing", &GameplayFixes::Settings::enableVulkanWaterRayTracing, false },
         { L"Visual", L"DisableCompositeDithering", &GameplayFixes::Settings::disableCompositeDithering, false },
         { L"Visual", L"EnableDLSSAutoExposure", &GameplayFixes::Settings::enableDLSSAutoExposure, false },
         { L"Visual", L"DisableInteriorLighting", &GameplayFixes::Settings::disableInteriorLighting, false },
@@ -1069,6 +1092,7 @@ namespace GameplayFixes
             }
 
             ReadModSettings(iniPath, settings);
+            Main::GeneralSettings::InitializePassThroughTest(iniPath.c_str());
             Logger::Log(iniReady ? "[SUCCESS] INI: config loaded." :
                 "[WARNING] INI: config has errors; some defaults may be in use.");
         }

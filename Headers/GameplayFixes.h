@@ -61,6 +61,7 @@ namespace GameplayFixes
         bool disableBodySearchHonorLoss = true;
         bool disableAntagonizeHonorLoss = false;
         bool disableOutOfBoundSnipers = false;
+        bool disableSpecialEditionContent = false;
         bool skipIntroSplashes = true;
         bool skipLegal = true;
         bool straightToStoryMode = false;
@@ -72,6 +73,12 @@ namespace GameplayFixes
         bool disableFilmGrain = false;
         bool disableScreenSpaceShadows = false;
         bool disableScreenSpaceReflections = false;
+        bool increaseWaterReflectionResolution = false;
+        bool improveWaterReflectionDetail = false;
+        bool useDetailedCubemapTrees = false;
+        bool disableWaterReflectionHeightField = false;
+        bool extendWaterCubemapFallback = false;
+        bool enableVulkanWaterRayTracing = false;
         bool disableCompositeDithering = false;
         float cameraFovOffset = 0.0f;
         bool enableDLSSAutoExposure = false;

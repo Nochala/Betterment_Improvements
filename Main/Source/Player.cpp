@@ -16,7 +16,6 @@ namespace
     constexpr std::uint64_t isPlayerControlOn = 0x7964097FCE4C244BULL;
     constexpr std::uint64_t isFirstPersonCameraActive = 0xA24C1D341C6E0D53ULL;
     constexpr std::uint64_t isPedOnFoot = 0x01FEE67DB37F59B2ULL;
-    constexpr std::uint64_t isPedStopped = 0x530944F6F4B8A214ULL;
     constexpr std::uint64_t isPedSwimming = 0x9DE327631295B4C2ULL;
     constexpr std::uint64_t isPedInCover = 0x60DFD0691A170B88ULL;
     constexpr std::uint64_t isPedUsingAnyScenario = 0x57AB4A3080F85143ULL;
@@ -69,9 +68,7 @@ namespace
     ULONGLONG nextLootScanAt = 0;
     ULONGLONG nextNearbyLootScanAt = 0;
     bool enabled = false;
-    bool walkingLimitActive = false;
-    bool runningRequested = false;
-    bool movedWhileRunning = false;
+    bool firstPersonMovementActive = false;
     std::uint32_t limitedPed = 0;
     std::uint32_t sprintControl = 0;
 
@@ -100,9 +97,8 @@ namespace
 
     void ClearLimit()
     {
-        if (walkingLimitActive && limitedPed != 0)
+        if (limitedPed != 0 && InvokeBoolean(doesEntityExist, limitedPed))
             SetMaximumMoveBlendRatio(limitedPed, 3.0f);
-        walkingLimitActive = false;
         limitedPed = 0;
     }
 
@@ -380,19 +376,13 @@ namespace Main::Player
 
         nativeInit(playerPedId);
         const std::uint32_t ped = static_cast<std::uint32_t>(*nativeCall());
-        if (ped == 0 || (limitedPed != 0 && limitedPed != ped))
-        {
-            walkingLimitActive = false;
-            limitedPed = 0;
-            runningRequested = false;
-            movedWhileRunning = false;
-            if (ped == 0)
-                return;
-        }
+        if (limitedPed != 0 && limitedPed != ped)
+            ClearLimit();
 
         nativeInit(playerId);
         const std::uint32_t player = static_cast<std::uint32_t>(*nativeCall());
-        const bool eligible = InvokeBoolean(isFirstPersonCameraActive) &&
+        firstPersonMovementActive = ped != 0 &&
+            InvokeBoolean(isFirstPersonCameraActive) &&
             InvokeBoolean(isPlayerControlOn, player) &&
             InvokeBoolean(isPedOnFoot, ped) &&
             !InvokeBoolean(isPedSwimming, ped) &&
@@ -400,11 +390,9 @@ namespace Main::Player
             !InvokeBoolean(isPedUsingAnyScenario, ped) &&
             !InvokeBoolean(isInCinematicMode);
 
-        if (!eligible)
+        if (!firstPersonMovementActive)
         {
             ClearLimit();
-            runningRequested = false;
-            movedWhileRunning = false;
             return;
         }
 
@@ -418,31 +406,16 @@ namespace Main::Player
         }
 
         if (sprintPressed)
-            runningRequested = true;
-
-        if (runningRequested)
-        {
-            if (!InvokeBoolean(isPedStopped, ped))
-                movedWhileRunning = true;
-            else if (movedWhileRunning && !sprintPressed)
-            {
-                runningRequested = false;
-                movedWhileRunning = false;
-            }
-        }
-
-        if (runningRequested)
             ClearLimit();
         else
         {
             SetMaximumMoveBlendRatio(ped, 1.0f);
-            walkingLimitActive = true;
             limitedPed = ped;
         }
     }
 
     bool NeedsFastUpdate()
     {
-        return enabled && walkingLimitActive;
+        return enabled && firstPersonMovementActive;
     }
 }

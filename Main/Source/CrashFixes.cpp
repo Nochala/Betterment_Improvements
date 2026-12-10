@@ -1,5 +1,7 @@
 #include "CrashFixes.h"
 #include "ShaderCaching.h"
+#include "WaterReflections.h"
+#include "VulkanWaterRayTracing.h"
 #include "../../Headers/Logger.h"
 #include <windows.h>
 #include "main.h"
@@ -378,6 +380,10 @@ namespace
     std::atomic<ShadowCreateShaderModule> shadowObservedCreateShaderModule{ nullptr };
     std::atomic<bool> screenSpaceShadowFixEnabled{ false };
     std::atomic<bool> vulkanShadowFixEnabled{ false };
+    std::atomic<bool> vulkanWaterDetailEnabled{ false };
+    std::atomic<bool> vulkanWaterHeightFieldBypassEnabled{ false };
+    std::atomic<bool> vulkanExtendedCubemapFallbackEnabled{ false };
+    std::atomic<bool> vulkanWaterRayTracingRequested{ false };
     std::atomic<bool> gfxDiagnosticsHooksEnabled{ false };
     std::atomic<unsigned int> shadowPatchedVariants{ 0 };
     constexpr unsigned int shadowStatusPresentLimit = 120;
@@ -1922,6 +1928,58 @@ namespace
         if (!original || original == &InterceptShadowCreateShaderModule)
             return -3;
 
+        const bool improveWaterDetail = vulkanWaterDetailEnabled.load();
+        const bool bypassWaterHeightField = vulkanWaterHeightFieldBypassEnabled.load();
+        const bool extendCubemapFallback = vulkanExtendedCubemapFallbackEnabled.load();
+        if ((improveWaterDetail || bypassWaterHeightField || extendCubemapFallback) &&
+            info && info->sType == 16 && info->pCode && module)
+        {
+            std::vector<std::uint32_t> replacement;
+            using Main::WaterReflections::DetailShader;
+            const auto variant = Main::WaterReflections::BuildDetailShader(info->pCode, info->codeSize,
+                improveWaterDetail, bypassWaterHeightField, extendCubemapFallback, replacement);
+            if (variant != DetailShader::None)
+            {
+                auto patched = *info;
+                patched.codeSize = replacement.size() * sizeof(replacement[0]);
+                patched.pCode = replacement.data();
+                void* shader = nullptr;
+                if (original(device, &patched, allocator, &shader) == 0)
+                {
+                    *module = shader;
+                    static std::atomic<unsigned int> appliedVariants{ 0 };
+                    const auto bit = static_cast<unsigned int>(variant);
+                    if ((appliedVariants.fetch_or(bit) & bit) == 0)
+                    {
+                        switch (variant)
+                        {
+                        case DetailShader::Resolve:
+                            Logger::Log("[INFO] ImproveWaterReflectionDetail: patched Vulkan temporal resolve.");
+                            break;
+                        case DetailShader::HorizontalFilter:
+                            Logger::Log("[INFO] ImproveWaterReflectionDetail: patched Vulkan horizontal filter.");
+                            break;
+                        case DetailShader::VerticalFilter:
+                            Logger::Log("[INFO] ImproveWaterReflectionDetail: patched Vulkan vertical filter.");
+                            break;
+                        case DetailShader::Combine:
+                            if (bypassWaterHeightField)
+                                Logger::Log("[INFO] DisableWaterReflectionHeightField: bypassed the Vulkan water reflection height field.");
+                            if (extendCubemapFallback)
+                                Logger::Log("[INFO] ExtendWaterCubemapFallback: extended the Vulkan cubemap fade range for water SSR.");
+                            break;
+                        default:
+                            break;
+                        }
+                    }
+                    return 0;
+                }
+                static std::atomic<bool> replacementRejected{ false };
+                if (!replacementRejected.exchange(true))
+                    Logger::Log("[WARNING] Water reflections: Vulkan rejected a replacement; retrying with the original shader.");
+            }
+        }
+
         if (vulkanShadowFixEnabled.load() && info && info->sType == 16 && info->pCode && module &&
             (info->codeSize == 25184 || info->codeSize == 74732) && info->pCode[0] == 0x07230203u)
         {
@@ -1963,7 +2021,7 @@ namespace
         return original(device, info, allocator, module);
     }
 
-    FARPROC GFXWrapVulkanFunction(LPCSTR name, FARPROC address)
+    FARPROC GFXWrapVulkanFunction(LPCSTR name, FARPROC address, VkInstance instance = VK_NULL_HANDLE)
     {
         if (!name || !address)
             return address;
@@ -1979,9 +2037,17 @@ namespace
                 reinterpret_cast<GFXVulkanGetProcFunction>(address), &GFXInterceptVkGetDeviceProcAddr);
             return reinterpret_cast<FARPROC>(&GFXInterceptVkGetDeviceProcAddr);
         }
-        if (vulkanShadowFixEnabled.load() && std::strcmp(name, "vkCreateShaderModule") == 0)
+        if ((vulkanShadowFixEnabled.load() || vulkanWaterDetailEnabled.load() ||
+            vulkanWaterHeightFieldBypassEnabled.load() || vulkanExtendedCubemapFallbackEnabled.load()) &&
+            std::strcmp(name, "vkCreateShaderModule") == 0)
         {
             return reinterpret_cast<FARPROC>(&InterceptShadowCreateShaderModule);
+        }
+        if (vulkanWaterRayTracingRequested.load())
+        {
+            address = reinterpret_cast<FARPROC>(Main::VulkanWaterRayTracing::WrapProc(instance, name,
+                reinterpret_cast<PFN_vkVoidFunction>(address),
+                reinterpret_cast<PFN_vkGetInstanceProcAddr>(gfxOriginalVkGetInstanceProcAddr.load())));
         }
         const bool diagnosticsEnabled = gfxDiagnosticsHooksEnabled.load();
         if (diagnosticsEnabled && std::strcmp(name, "vkQueuePresentKHR") == 0)
@@ -2017,7 +2083,7 @@ namespace
         if (!original)
             return nullptr;
         InterlockedIncrement(&gfxVulkanLookupCount);
-        return GFXWrapVulkanFunction(name, original(instance, name));
+        return GFXWrapVulkanFunction(name, original(instance, name), reinterpret_cast<VkInstance>(instance));
     }
 
     FARPROC WINAPI GFXInterceptVkGetDeviceProcAddr(void* device, const char* name)
@@ -2553,26 +2619,58 @@ namespace Main::CrashFixes
         framerateLimit.store(fps, std::memory_order_relaxed);
     }
 
-    void InitializeScreenSpaceShadowFix(bool enabled)
+    void InitializeShaderFixes(bool screenSpaceShadows, bool waterReflectionDetail,
+        bool disableWaterReflectionHeightField, bool extendWaterCubemapFallback, bool enableVulkanWaterRayTracing)
     {
-        if (!enabled || screenSpaceShadowFixEnabled.exchange(true))
+        const bool waterFixRequested = waterReflectionDetail || disableWaterReflectionHeightField || extendWaterCubemapFallback;
+        if (!screenSpaceShadows && !waterFixRequested && !enableVulkanWaterRayTracing)
             return;
 
         const char* graphicsApi = Main::ShaderCaching::GetConfiguredGraphicsApi();
-        const bool tryDx12 = !graphicsApi || std::strcmp(graphicsApi, "Vulkan") != 0;
-        const bool tryVulkan = !graphicsApi || std::strcmp(graphicsApi, "DirectX 12") != 0;
-        const bool dx12 = tryDx12 && GFXInstallDX12ShadowCallsites();
+        const bool configuredVulkan = graphicsApi && std::strcmp(graphicsApi, "Vulkan") == 0;
+        const bool shadowDx12 = screenSpaceShadows && !configuredVulkan;
+        const bool shadowVulkan = screenSpaceShadows && (!graphicsApi || std::strcmp(graphicsApi, "DirectX 12") != 0);
+        const bool waterVulkan = configuredVulkan && waterFixRequested;
+        const IMAGE_NT_HEADERS64* nt = nullptr;
+        const auto* image = reinterpret_cast<const std::uint8_t*>(GetModuleHandleW(nullptr));
+        const bool waterRayTracing = enableVulkanWaterRayTracing && configuredVulkan && HasValidImage(image, nt) &&
+            nt->FileHeader.TimeDateStamp == 0x65EEC92E && nt->OptionalHeader.SizeOfImage == 0x07397600;
+        screenSpaceShadowFixEnabled.store(screenSpaceShadows);
+        const bool dx12 = shadowDx12 && GFXInstallDX12ShadowCallsites();
 
-        vulkanShadowFixEnabled.store(tryVulkan);
-        const bool vulkan = tryVulkan && (gfxImports[0].slot || GFXInstallImportHooks(true));
+        vulkanShadowFixEnabled.store(shadowVulkan);
+        vulkanWaterDetailEnabled.store(waterVulkan && waterReflectionDetail);
+        vulkanWaterHeightFieldBypassEnabled.store(waterVulkan && disableWaterReflectionHeightField);
+        vulkanExtendedCubemapFallbackEnabled.store(waterVulkan && extendWaterCubemapFallback);
+        vulkanWaterRayTracingRequested.store(waterRayTracing);
+        const bool vulkan = (shadowVulkan || waterVulkan || waterRayTracing) && (gfxImports[0].slot || GFXInstallImportHooks(true));
         if (!vulkan)
+        {
             vulkanShadowFixEnabled.store(false);
-        if (!dx12 && !vulkan)
+            vulkanWaterDetailEnabled.store(false);
+            vulkanWaterHeightFieldBypassEnabled.store(false);
+            vulkanExtendedCubemapFallbackEnabled.store(false);
+            vulkanWaterRayTracingRequested.store(false);
+        }
+        if (!dx12 && !(shadowVulkan && vulkan))
             screenSpaceShadowFixEnabled.store(false);
-        if (tryDx12 && !dx12)
+        if (shadowDx12 && !dx12)
             Logger::Log("[WARNING] ScreenSpaceShadowFix: DX12 pipeline calls could not be validated or hooked.");
-        if (tryVulkan && !vulkan)
+        if (shadowVulkan && !vulkan)
             Logger::Log("[WARNING] ScreenSpaceShadowFix: Vulkan procedure lookup hook could not be installed.");
+        if (waterReflectionDetail && !configuredVulkan)
+            Logger::Log("[WARNING] ImproveWaterReflectionDetail: Vulkan is required.");
+        if (disableWaterReflectionHeightField && !configuredVulkan)
+            Logger::Log("[WARNING] DisableWaterReflectionHeightField: Vulkan is required.");
+        if (extendWaterCubemapFallback && !configuredVulkan)
+            Logger::Log("[WARNING] ExtendWaterCubemapFallback: Vulkan is required.");
+        if (enableVulkanWaterRayTracing && !waterRayTracing)
+            Logger::Log("[WARNING] EnableVulkanWaterRayTracing: supported RDR2 executable and Vulkan are required.");
+        if (waterRayTracing)
+            Logger::Log(vulkan ? "[INFO] EnableVulkanWaterRayTracing: Vulkan startup interception ready." :
+                "[WARNING] EnableVulkanWaterRayTracing: Vulkan procedure lookup hook could not be installed.");
+        if (waterVulkan && !vulkan)
+            Logger::Log("[WARNING] Water reflections: Vulkan procedure lookup hook could not be installed.");
     }
 
     void ShutdownCrashDiagnostics()
@@ -2581,6 +2679,10 @@ namespace Main::CrashFixes
         RemoveFrameUpdateHook();
         screenSpaceShadowFixEnabled.store(false);
         vulkanShadowFixEnabled.store(false);
+        vulkanWaterDetailEnabled.store(false);
+        vulkanWaterHeightFieldBypassEnabled.store(false);
+        vulkanExtendedCubemapFallbackEnabled.store(false);
+        vulkanWaterRayTracingRequested.store(false);
         GFXRemoveDX12ShadowCallsites();
         gfxDiagnosticsHooksEnabled.store(false);
         InterlockedExchange(&gfxWatchdogEnabled, 0);

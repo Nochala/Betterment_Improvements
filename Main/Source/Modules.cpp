@@ -2,6 +2,7 @@
 #include "Audio.h"
 #include "../../Headers/GameplayFixes.h"
 #include "SkipIntro.h"
+#include "SpecialEdition.h"
 #include "RemoveBlackBars.h"
 #include "Lighting.h"
 #include "Camera.h"
@@ -1072,6 +1073,9 @@ namespace Main
 {
     void InitializeEarly(const GameplayFixes::Settings& settings)
     {
+        SpecialEdition::Initialize(settings.enabled && settings.disableSpecialEditionContent);
+        WaterReflections::InitializeHighResolution(settings.enabled && settings.increaseWaterReflectionResolution);
+        WaterReflections::InitializeDetailedCubemapTrees(settings.enabled && settings.useDetailedCubemapTrees);
         CrashFixes::InitializeCrashDiagnostics(settings.enabled && settings.crashDiagnostics,
             settings.crashDiagnosticsGraphicsHooks);
         if (settings.enabled && settings.scriptHookV2CrashFix)
@@ -1084,7 +1088,11 @@ namespace Main
 
         if (settings.enabled)
             CrashFixes::InitializeFramerateCap(settings.framerateCap ? settings.framerateLimit : 0);
-        CrashFixes::InitializeScreenSpaceShadowFix(settings.enabled && settings.screenSpaceShadowFix);
+        CrashFixes::InitializeShaderFixes(settings.enabled && settings.screenSpaceShadowFix,
+            settings.enabled && settings.improveWaterReflectionDetail,
+            settings.enabled && settings.disableWaterReflectionHeightField,
+            settings.enabled && settings.extendWaterCubemapFallback,
+            settings.enabled && settings.enableVulkanWaterRayTracing);
         Display::InitializeCameraFovOffset(settings.enabled, settings.cameraFovOffset);
         DLSS::Initialize(settings.enabled && settings.enableDLSSAutoExposure);
         CrashFixes::InitializeTextureStreamingStutterFix(settings.enabled && settings.textureStreamingStutterFix);
