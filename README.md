@@ -6,6 +6,8 @@
 
 A big project of mine that's deeply inspired by GTA IV Fusion Fix by ThirteenAG. The goal of this mod is to address Red Dead Redemption II engine limitations and visual issues while also introducing a wide range of gameplay improvements and quality-of-life features. 
 
+**Abandoned due to Loads of AI accessors ripping my source leading me disinterested. Install the latest release or use an AI generated equivalent hosted on Nexus.** 
+
 ---
 ### Features
 - **See the [full feature list wiki](https://github.com/Nochala/Betterment_Improvements/wiki/Full-Feature-List) for all available options.**
